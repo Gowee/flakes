@@ -112,7 +112,7 @@ nix run nixpkgs#colmena -- apply --on <hostname>
 nix run nixpkgs#colmena -- apply
 ```
 
-After a switch, systemd re-evaluates unit dependencies — services that gained new `bindsTo`/`after` will only run cleanly after a reboot unless the underlying state is already present.
+After a switch, systemd re-evaluates unit dependencies — services that gained new `bindsTo`/`after` will only run cleanly after a reboot unless the underlying state is already present. Note that hosts using `keywa-pin` (`tyo2`) or `keywa-sops` (`nium0`) block at boot awaiting Telegram approval, so reboots on those hosts are not unattended.
 
 ### Recover `gravity-srv6` after a failed start
 
@@ -206,6 +206,21 @@ Comment out the host name in the `hostNames` list in `flake.nix`. Do not delete 
    systemctl show gravity-srv6.service             | grep ExecMainStart
    ```
    If srv6 started before the `.device` was active, the `.device BindsTo` fix is missing.
+
+### Asymmetric `divi` / 464XLAT return path (high RTT after Gravity ingress)
+
+If `mtr` shows normal RTT to the exit host's Gravity hop (`<100 ms`), then jumps (`>200 ms`) starting at `10.200.0.1` (`divi`) and the host's IPv4:
+
+1. Check how `main` routes `divi` return traffic on the exit host:
+   ```bash
+   ip -6 route get fibmatch <client-gravity-ip> from <host-divi-prefix>::1
+   ```
+   Even when `2a0c:b641:69c::/48 from 2a0c:b641:69c::/48 dev gravity` appears in `ip -6 route show table main`, if `fibmatch` returns `default via ... dev eth0`, `divi` replies are leaking out `eth0` via the public BGP exit node instead of returning through `gravity`.
+2. Check for pending kernel/networkd drift from an in-place `colmena apply`:
+   ```bash
+   readlink -f /run/booted-system/kernel /run/current-system/kernel
+   ```
+   Rebooting onto `/run/current-system/kernel` clears the stale live FIB/SADR state.
 
 ### Force-push safety
 
