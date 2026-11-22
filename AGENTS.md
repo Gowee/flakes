@@ -6,7 +6,7 @@ Multi-host NixOS configuration using **Nix Flakes**, **Colmena**, **sops-nix**, 
 
 | Host | Role | Special |
 |---|---|---|
-| `svr1` | Shanghai TZ | grafana, podman, telegraf, influxdb2 |
+| `svr1` | Shanghai TZ | grafana, podman, influxdb2 |
 | `nah0` | Shanghai TZ | gateway enabled |
 | `tyo2` | Tokyo TZ | **impermanence + keywa-pin + dedicated IPSec key** |
 | `bud0` | Decommissioned — comment kept in flake.nix, dir retained | |
