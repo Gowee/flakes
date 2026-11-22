@@ -181,6 +181,15 @@ For Aliyun ECS hosts (e.g. `tyo3`; `aliyun` CLI and credentials live on `nium0` 
 
 Comment out the host name in the `hostNames` list in `flake.nix`. Do not delete `hosts/${name}/` — keeping the directory preserves context and makes restoration a one-line edit.
 
+## Babel link quality (`etx`) on WAN tunnels
+
+`modules/gravity/default.nix` configures Babel interfaces with `link quality etx;`, `rxcost` (default `32`, `16` on `tyo3`), and `rtt cost 1024;`. Known limitations of standard Babel loss handling on WAN / TCP-over-tunnel overlays:
+
+- **ETX is too mild for TCP.** RFC 8966 Appendix 2 ETX scales cost as `rxcost / (alpha * beta)`. At 10% loss (`0.9 * 0.9 = 0.81`), `rxcost 32` only rises to `~40` (`+8`), which is negligible next to `rtt cost 1024` even though TCP throughput degrades severely at 5–10% loss.
+- **`k-out-of-j` (`limit <1..16>`) is too brittle.** With `link quality none;`, BIRD's `j` window is fixed at `16` and `limit` (default `12`) is a hard binary cutoff to `BABEL_INFINITY` (`65535`). Raising `limit` to `14`–`15` to reject ~10% loss will completely blackhole a link on 2–3 stray drops within `16 * hello_interval` even when no backup relay exists.
+- **No standard steep soft penalty.** Neither upstream BIRD, `babeld`, nor FRR provides a steep/nonlinear `loss_cost` term (analogous to RFC 9616 `rtt_cost`); achieving one requires patching BIRD's `babel_update_cost()`.
+- **Config-only levers:** Lowering `rxcost` reduces fixed per-hop cost so multi-hop relays can beat high-RTT direct links (at the cost of smaller absolute ETX deltas); lowering `rtt cost` relative to `rxcost` increases ETX's weight relative to RTT, but penalizes every extra hop even when lossless.
+
 ## Engineering standards
 
 - **Commits.** Conventional Commits (`feat:`, `fix:`, `refactor:`, `chore:`, `docs:`). Subject ≤50 chars. Multi-paragraph body only when the why isn't obvious.
