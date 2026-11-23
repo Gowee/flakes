@@ -110,7 +110,14 @@ in
 
   config = mkIf cfg.enable (mkMerge [
     ({
-      boot.kernelModules = [ "vrf" "tun" ]; # tun for tayga
+      boot.kernelModules = [
+        "vrf"
+        "tun" # tun for tayga
+        "xfrm_user"
+        "xfrm_interface"
+        "esp4"
+        "esp6"
+      ];
       boot.kernel.sysctl = {
         "net.vrf.strict_mode" = 1;
         "net.ipv6.conf.default.forwarding" = 1;
@@ -124,6 +131,9 @@ in
         "net.ipv4.tcp_l3mdev_accept" = 0;
         "net.ipv4.udp_l3mdev_accept" = 0;
         "net.ipv4.raw_l3mdev_accept" = 0;
+        # RFC 5837: include incoming interface info in ICMP errors (for traceroute -e across gn* links)
+        "net.ipv4.icmp_errors_extension_mask" = 1;
+        "net.ipv6.icmp.errors_extension_mask" = 1;
       };
 
       systemd.services.gravity-rules = {
@@ -572,7 +582,13 @@ in
       };
       services.charon-kernel = {
         enable = true;
+        mtu = 1400;
+        masterDevice = "gravity";
         interfaceNamePrefix = "gn";
+        # Linux link group (IFLA_GROUP) reserved as charon-kernel-daemon's
+        # ownership tag so it only reconciles/deletes its own gn* XFRM links
+        # and leaves foreign interfaces (eth0, gravity, divi, nat64) untouched.
+        interfaceGroup = 17227;
       };
       systemd.services.charon-kernel = {
         after = [ "sys-subsystem-net-devices-gravity.device" ];
@@ -592,6 +608,8 @@ in
           preStop = "${command} down";
           serviceConfig = {
             Type = "oneshot";
+            Restart = "on-failure";
+            RestartSec = 10;
             RemainAfterExit = true;
           };
           unitConfig = {
