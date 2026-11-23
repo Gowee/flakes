@@ -199,7 +199,14 @@ in
         gravity = {
           name = config.systemd.network.netdevs.gravity.netdevConfig.Name;
           address = cfg.address;
-          linkConfig.RequiredForOnline = false;
+          linkConfig = {
+            RequiredForOnline = false;
+            # Linux link group (IFLA_GROUP) tagging the `gravity` VRF master device
+            # so nftables (`meta oifgroup 1`) can catch outer ESP packets looping
+            # back into the overlay VRF. Distinct from `interfaceGroup = 17227`
+            # on `charon-kernel`, which tags `gn*` XFRM tunnel interfaces.
+            Group = 1;
+          };
           # When systemd-networkd reconfigures or reloads gravity.network, it
           # drops the kernel-created `local` route (metric 0) in the VRF table
           # while keeping the mesh address, leaving only the kernel's metric 256
@@ -255,6 +262,23 @@ in
         stateles = {
           name = config.systemd.network.netdevs.stateles.netdevConfig.Name;
           linkConfig.RequiredForOnline = false;
+        };
+      };
+
+      # Drop already-encrypted outer ESP packets (marked 0x1 by ranet endpoint
+      # `fwmark` via XFRM `set_mark_out`) if an overlay/main route tries to send
+      # them back into the `gravity` VRF (`oifgroup 1`). Prevents tunnel-in-tunnel
+      # encapsulation loops across any interface in the VRF without hardcoding names.
+      networking.nftables = {
+        enable = true;
+        tables.gravity-loop-prevention = {
+          family = "inet";
+          content = ''
+            chain postrouting-filter {
+              type filter hook postrouting priority filter; policy accept;
+              meta mark & 0x00000001 != 0 meta oifgroup 1 counter drop
+            }
+          '';
         };
       };
     })
@@ -580,6 +604,10 @@ in
             address_family = ep.addressFamily;
             address = ep.address;
             port = cfg.ipsec.port;
+            # Sets XFRM `set_mark_out` (`XFRMA_SET_MARK`) on outbound SAs so
+            # encapsulated outer packets carry mark bit 0x1 and are dropped by
+            # `gravity-loop-prevention` if routed back into `gravity` (Group = 1).
+            fwmark = "0x00000001/0x00000001";
           })
           cfg.ipsec.endpoints;
       };
