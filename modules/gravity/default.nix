@@ -12,6 +12,8 @@ let
   stateles = config.systemd.network.netdevs.stateles.vrfConfig.Table;
 in
 {
+  imports = [ inputs.strongswan-kernel-rust.nixosModules.default ];
+
   options.services.gravity = {
     enable = mkEnableOption "gravity overlay network, next generation";
     ipsec = {
@@ -554,97 +556,103 @@ in
         wantedBy = [ "multi-user.target" ];
       };
     })
-    (mkIf cfg.ipsec.enable (
-      let
-        swan-updown = pkgs.rustPlatform.buildRustPackage {
-          pname = "swan-updown";
-          version = "0.3.1";
-          src = inputs.swan-updown;
-          cargoLock.lockFile = "${inputs.swan-updown}/Cargo.lock";
-          doCheck = false; # upstream has no tests; build-only check
-        };
-      in
-      {
-        sops.secrets.ipsec.sopsFile = ./secrets.yaml;
-        environment.systemPackages = [ pkgs.strongswan ];
-        environment.etc."ranet/config.json".source = (pkgs.formats.json { }).generate "config.json" {
-          organization = cfg.ipsec.organization;
-          common_name = cfg.ipsec.commonName;
-          endpoints = builtins.map
-            (ep: {
-              serial_number = ep.serialNumber;
-              address_family = ep.addressFamily;
-              address = ep.address;
-              port = cfg.ipsec.port;
-              updown = "${swan-updown}/bin/swan-updown --prefix gn --master gravity --mtu 1400";
-            })
-            cfg.ipsec.endpoints;
-        };
-        systemd.services.gravity-ipsec =
-          let
-            command = "ranet -c /etc/ranet/config.json -r /var/lib/gravity/registry.json -k ${config.sops.secrets.ipsec.path}";
-          in
-          {
-            path = [
-              inputs.ranet-ipsec.packages.x86_64-linux.default
-              pkgs.iproute2
-            ];
-            script = "${command} up";
-            reload = "${command} up";
-            preStop = "${command} down";
-            serviceConfig = {
-              Type = "oneshot";
-              RemainAfterExit = true;
-            };
-            unitConfig = {
-              AssertFileNotEmpty = "/var/lib/gravity/registry.json";
-            };
-            bindsTo = [
-              "strongswan-swanctl.service"
-              "sys-subsystem-net-devices-gravity.device"
-            ];
-            wants = [
-              "network-online.target"
-              "strongswan-swanctl.service"
-              "sops-install-secrets.service"
-            ];
-            after = [
-              "network-online.target"
-              "strongswan-swanctl.service"
-              "sops-install-secrets.service"
-              "sys-subsystem-net-devices-gravity.device"
-            ];
-            wantedBy = [ "multi-user.target" ];
-            reloadTriggers = [ config.environment.etc."ranet/config.json".source ];
+    (mkIf cfg.ipsec.enable {
+      sops.secrets.ipsec.sopsFile = ./secrets.yaml;
+      environment.etc."ranet/config.json".source = (pkgs.formats.json { }).generate "config.json" {
+        organization = cfg.ipsec.organization;
+        common_name = cfg.ipsec.commonName;
+        endpoints = builtins.map
+          (ep: {
+            serial_number = ep.serialNumber;
+            address_family = ep.addressFamily;
+            address = ep.address;
+            port = cfg.ipsec.port;
+          })
+          cfg.ipsec.endpoints;
+      };
+      services.charon-kernel = {
+        enable = true;
+        interfaceNamePrefix = "gn";
+      };
+      systemd.services.charon-kernel = {
+        after = [ "sys-subsystem-net-devices-gravity.device" ];
+        bindsTo = [ "sys-subsystem-net-devices-gravity.device" ];
+      };
+      systemd.services.gravity-ipsec =
+        let
+          command = "ranet --vici /run/strongswan/charon.vici -c /etc/ranet/config.json -r /var/lib/gravity/registry.json -k ${config.sops.secrets.ipsec.path}";
+        in
+        {
+          path = [
+            inputs.ranet-ipsec.packages.x86_64-linux.default
+            pkgs.iproute2
+          ];
+          script = "${command} up";
+          reload = "${command} up";
+          preStop = "${command} down";
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
           };
-        services.strongswan-swanctl = {
-          enable = true;
-          strongswan.extraConfig = ''
-            charon {
-              interfaces_use = ${lib.strings.concatStringsSep "," cfg.ipsec.interfaces}
-              port = 0
-              port_nat_t = ${toString cfg.ipsec.port}
-              retransmit_timeout = 30
-              retransmit_base = 1
-              plugins {
-                socket-default {
-                  set_source = yes
-                  set_sourceif = yes
-                }
-                dhcp {
-                  load = no
-                }
-              }
-            }
-            charon-systemd {
-              journal {
-                default = -1
-                ike = 0
-              }
-            }
-          '';
+          unitConfig = {
+            AssertFileNotEmpty = "/var/lib/gravity/registry.json";
+          };
+          bindsTo = [
+            "strongswan-swanctl.service"
+            "sys-subsystem-net-devices-gravity.device"
+          ];
+          wants = [
+            "network-online.target"
+            "strongswan-swanctl.service"
+            "sops-install-secrets.service"
+          ];
+          after = [
+            "network-online.target"
+            "strongswan-swanctl.service"
+            "sops-install-secrets.service"
+            "sys-subsystem-net-devices-gravity.device"
+          ];
+          wantedBy = [ "multi-user.target" ];
+          reloadTriggers = [ config.environment.etc."ranet/config.json".source ];
         };
-      }
-    ))
+      services.strongswan-swanctl = {
+        enable = true;
+        strongswan.extraConfig = ''
+          charon {
+            ikesa_table_size = 32
+            ikesa_table_segments = 4
+            reuse_ikesa = no
+            interfaces_use = ${lib.strings.concatStringsSep "," cfg.ipsec.interfaces}
+            port = 0
+            port_nat_t = ${toString cfg.ipsec.port}
+            retransmit_timeout = 30
+            retransmit_base = 1
+            load_modular = yes
+            plugins {
+              include ${config.services.strongswan-swanctl.package}/share/strongswan/templates/config/plugins/*.conf
+              socket-default {
+                set_source = yes
+                set_sourceif = yes
+              }
+              dhcp {
+                load = no
+              }
+              kernel-netlink {
+                load = no
+              }
+              kernel-rust {
+                load = yes
+              }
+            }
+          }
+          charon-systemd {
+            journal {
+              default = -1
+              ike = 0
+            }
+          }
+        '';
+      };
+    })
   ]);
 }

@@ -23,9 +23,8 @@
     impermanence = {
       url = "github:nix-community/impermanence";
     };
-    swan-updown = {
-      url = "github:6-6-6/swan-updown";
-      flake = false;
+    strongswan-kernel-rust = {
+      url = "github:NickCao/strongswan-kernel-rust";
     };
     nickcao-flakes = {
       url = "github:NickCao/flakes";

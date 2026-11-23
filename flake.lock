@@ -190,6 +190,22 @@
         "type": "github"
       }
     },
+    "nixpkgs_3": {
+      "locked": {
+        "lastModified": 1795403596,
+        "narHash": "sha256-jTTKbeM7P1Ou0S1J2VJ0qnkPgm8zG/odfYsNsGEApdw=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "c40f3fa4eb374e1d5ee89ffe8a72ba531397d257",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable-small",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
     "ranet-ipsec": {
       "inputs": {
         "flake-utils": [
@@ -223,7 +239,7 @@
         "nixpkgs": "nixpkgs_2",
         "ranet-ipsec": "ranet-ipsec",
         "sops-nix": "sops-nix",
-        "swan-updown": "swan-updown"
+        "strongswan-kernel-rust": "strongswan-kernel-rust"
       }
     },
     "sops-nix": {
@@ -262,19 +278,21 @@
         "type": "github"
       }
     },
-    "swan-updown": {
-      "flake": false,
+    "strongswan-kernel-rust": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_3"
+      },
       "locked": {
-        "lastModified": 1783922655,
-        "narHash": "sha256-22RthqQa3/nXIBoHeGezqvS4qscm+qS3/iIi9YFJLTk=",
-        "owner": "6-6-6",
-        "repo": "swan-updown",
-        "rev": "1629fbc02c3d70276576330b9060a815146485d8",
+        "lastModified": 1794968112,
+        "narHash": "sha256-JifUwuw+GWdAg1IhVJYpCJeaG2HJSolmVxbKhQwopE8=",
+        "owner": "NickCao",
+        "repo": "strongswan-kernel-rust",
+        "rev": "4390fa61023318f37e6b26fed79136f084a67145",
         "type": "github"
       },
       "original": {
-        "owner": "6-6-6",
-        "repo": "swan-updown",
+        "owner": "NickCao",
+        "repo": "strongswan-kernel-rust",
         "type": "github"
       }
     },
