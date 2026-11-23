@@ -118,23 +118,26 @@ in
         "esp4"
         "esp6"
       ];
-      boot.kernel.sysctl = {
-        "net.vrf.strict_mode" = 1;
-        "net.ipv6.conf.default.forwarding" = 1;
-        "net.ipv4.conf.default.forwarding" = 1;
-        "net.ipv6.conf.all.forwarding" = 1;
-        "net.ipv4.conf.all.forwarding" = 1;
-        # https://www.kernel.org/doc/html/latest/networking/vrf.html#applications
-        # established sockets will be created in the VRF based on the ingress interface
-        # in case ingress traffic comes from inside the VRF targeting VRF external addresses
-        # the connection would silently fail
-        "net.ipv4.tcp_l3mdev_accept" = 0;
-        "net.ipv4.udp_l3mdev_accept" = 0;
-        "net.ipv4.raw_l3mdev_accept" = 0;
-        # RFC 5837: include incoming interface info in ICMP errors (for traceroute -e across gn* links)
-        "net.ipv4.icmp_errors_extension_mask" = 1;
-        "net.ipv6.icmp.errors_extension_mask" = 1;
-      };
+      boot.kernel.sysctl =
+        {
+          "net.vrf.strict_mode" = 1;
+          "net.ipv6.conf.default.forwarding" = 1;
+          "net.ipv4.conf.default.forwarding" = 1;
+          "net.ipv6.conf.all.forwarding" = 1;
+          "net.ipv4.conf.all.forwarding" = 1;
+          # https://www.kernel.org/doc/html/latest/networking/vrf.html#applications
+          # established sockets will be created in the VRF based on the ingress interface
+          # in case ingress traffic comes from inside the VRF targeting VRF external addresses
+          # the connection would silently fail
+          "net.ipv4.tcp_l3mdev_accept" = 0;
+          "net.ipv4.udp_l3mdev_accept" = 0;
+          "net.ipv4.raw_l3mdev_accept" = 0;
+        }
+        // lib.optionalAttrs (lib.versionAtLeast config.boot.kernelPackages.kernel.version "6.19") {
+          # RFC 5837: include incoming interface info in ICMP errors (for traceroute -e across gn* links)
+          "net.ipv4.icmp_errors_extension_mask" = 1;
+          "net.ipv6.icmp.errors_extension_mask" = 1;
+        };
 
       systemd.services.gravity-rules = {
         path = with pkgs; [
