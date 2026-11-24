@@ -22,6 +22,9 @@
     keyFile = "/persist/var/lib/sops.key";
     generateKey = false;
   };
+  sops.secrets.blackhole_check_ntfy_url = {
+    sopsFile = ./secrets.yaml;
+  };
 
   # ── Zram swap — no disk swap ───────────────────────────────────────────
   zramSwap = {
@@ -61,6 +64,10 @@
   services.gravity = {
     enable = true;
     reload.enable = true;
+    blackholeCheck = {
+      enable = true;
+      ntfyUrlFile = config.sops.secrets.blackhole_check_ntfy_url.path;
+    };
     divi = {
       enable = true;
       prefix = "2a0c:b641:69c:fb84:0:4::/96";

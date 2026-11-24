@@ -44,6 +44,24 @@ in
       };
     };
     reload.enable = mkEnableOption "auto reload registry";
+    blackholeCheck = {
+      enable = mkEnableOption "periodic Babel transit blackhole checker";
+      interval = mkOption {
+        type = types.str;
+        default = "hourly";
+        description = "systemd OnCalendar schedule for blackhole checks";
+      };
+      allLinks = mkOption {
+        type = types.bool;
+        default = false;
+        description = "test every link per peer instead of deduplicating by peer CN";
+      };
+      ntfyUrlFile = mkOption {
+        type = types.nullOr (types.either types.path types.str);
+        default = null;
+        description = "path to file containing the ntfy reporting URL";
+      };
+    };
     config = mkOption {
       type = types.nullOr types.path;
       default = null;
@@ -549,6 +567,50 @@ in
         timerConfig = {
           OnBootSec = "0";
           OnCalendar = "*:0/15";
+        };
+        wantedBy = [ "timers.target" ];
+      };
+    })
+    (mkIf cfg.blackholeCheck.enable {
+      systemd.services.gravity-blackhole-check = {
+        path =
+          with pkgs;
+          [
+            config.services.bird.package
+            iproute2
+            iputils
+            gawk
+            coreutils
+            curl
+          ]
+          ++ lib.optional cfg.ipsec.enable config.services.strongswan-swanctl.package;
+        script = ''
+          exec ${pkgs.runtimeShell} ${./check-blackhole.sh} \
+            ${lib.optionalString cfg.blackholeCheck.allLinks "--all-links"} \
+            ${lib.optionalString (cfg.blackholeCheck.ntfyUrlFile != null) "--ntfy-url-file ${lib.escapeShellArg (toString cfg.blackholeCheck.ntfyUrlFile)}"}
+        '';
+        unitConfig.ConditionPathExists = "/sys/class/net/gravity";
+        after =
+          [
+            "network-online.target"
+            "bird.service"
+            "sys-subsystem-net-devices-gravity.device"
+          ]
+          ++ lib.optional cfg.ipsec.enable "gravity-ipsec.service"
+          ++ lib.optional (cfg.blackholeCheck.ntfyUrlFile != null) "sops-install-secrets.service";
+        wants =
+          [
+            "network-online.target"
+            "bird.service"
+          ]
+          ++ lib.optional (cfg.blackholeCheck.ntfyUrlFile != null) "sops-install-secrets.service";
+        serviceConfig.Type = "oneshot";
+      };
+      systemd.timers.gravity-blackhole-check = {
+        timerConfig = {
+          OnCalendar = cfg.blackholeCheck.interval;
+          OnBootSec = "5m";
+          RandomizedDelaySec = "1m";
         };
         wantedBy = [ "timers.target" ];
       };
