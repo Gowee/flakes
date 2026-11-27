@@ -216,20 +216,24 @@ Comment out the host name in the `hostNames` list in `flake.nix`. Do not delete 
    ```
    If srv6 started before the `.device` was active, the `.device BindsTo` fix is missing.
 
-### Asymmetric `divi` / 464XLAT return path (high RTT after Gravity ingress)
+### Asymmetric / broken `divi` / 464XLAT return path (leak out `eth0`)
 
-If `mtr` shows normal RTT to the exit host's Gravity hop (`<100 ms`), then jumps (`>200 ms`) starting at `10.200.0.1` (`divi`) and the host's IPv4:
+If `mtr` shows normal RTT to the exit host's Gravity hop (`<100 ms`) then jumps (`>200 ms`) starting at `10.200.0.1` (`divi`), **or** `divi` / 464XLAT drops replies completely (`tcpdump` on the exit host shows `divi In` followed by `eth0 Out` instead of `gn* Out`):
 
 1. Check how `main` routes `divi` return traffic on the exit host:
    ```bash
    ip -6 route get fibmatch <client-gravity-ip> from <host-divi-prefix>::1
    ```
-   Even when `2a0c:b641:69c::/48 from 2a0c:b641:69c::/48 dev gravity` appears in `ip -6 route show table main`, if `fibmatch` returns `default via ... dev eth0`, `divi` replies are leaking out `eth0` via the public BGP exit node instead of returning through `gravity`.
+   Even when `2a0c:b641:69c::/48 from 2a0c:b641:69c::/48 dev gravity` appears in `ip -6 route show table main`, if `fibmatch` returns `default via ... dev eth0`, `divi` replies are leaking out `eth0` (either returning asymmetrically via public BGP or getting dropped) instead of entering `gravity`.
 2. Check for pending kernel/networkd drift from an in-place `colmena apply`:
    ```bash
    readlink -f /run/booted-system/kernel /run/current-system/kernel
    ```
-   Rebooting onto `/run/current-system/kernel` clears the stale live FIB/SADR state.
+   **Observation (`nah1`, 2026-11-27):** This still happens even when `booted` and `current` kernels match (`6.18.63`), after in-place `colmena apply` reloads `gravity.network` via `systemd-networkd`.
+   **Suspected cause (unconfirmed upstream):** Linux `CONFIG_IPV6_SUBTREES` docs warn against mixing `from <prefix>` (SADR) and non-SADR routes in the same table (`table main` mixes `2a0c:b641:69c::/48 from 2a0c:b641:69c::/48 dev gravity`, `<host-prefix>::/60 dev gravity`, and `default nhid ... dev eth0`). In-place `systemd-networkd` updates appear to leave the live `fib6` subtree unreachable to lookups even while `ip -6 route show` still prints the entry.
+3. Recovery & prevention:
+   - Prefer `colmena apply --reboot` whenever `gravity.network` changes. Rebooting clears the stale live FIB/SADR state reliably.
+   - Untested in-place workaround to try before rebooting: explicitly delete the SADR subtree node with `from` (`ip -6 route del 2a0c:b641:69c::/48 from 2a0c:b641:69c::/48 dev gravity metric 1024`), run `networkctl reconfigure gravity`, and re-verify `fibmatch`.
 
 ### Force-push safety
 
