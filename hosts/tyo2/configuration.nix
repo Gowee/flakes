@@ -26,6 +26,7 @@
   # timeout=0: Boot immediately, no menu visible
   boot.loader.grub = {
     enable = true;
+    configurationLimit = 2;
     # device set automatically by disko from the disk layout
     extraConfig = ''
       set noedit=1

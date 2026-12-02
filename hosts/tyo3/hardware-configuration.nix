@@ -34,7 +34,7 @@
                     mountpoint = "/boot";
                   };
                   "/@nix" = {
-                    mountOptions = [ "compress=zstd" "noatime" ];
+                    mountOptions = [ "compress-force=zstd" "noatime" ];
                     mountpoint = "/nix";
                   };
                   "/@persist" = {

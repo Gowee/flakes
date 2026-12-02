@@ -8,6 +8,7 @@
 
   boot.loader.grub = {
     enable = true;
+    configurationLimit = 2;
   };
 
   boot.kernelParams = [ "panic=1" "sysrq=0" ];
