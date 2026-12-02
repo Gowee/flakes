@@ -14,10 +14,10 @@
   boot.loader.systemd-boot.configurationLimit = 3;
   boot.loader.grub.configurationLimit = 3;
 
-  services.journald.extraConfig = ''
-    SystemMaxUse=100M
-    SystemKeepFree=500M
-    RuntimeMaxUse=50M
-    MaxRetentionSec=2weeks
-  '';
+  services.journald.settings.Journal = {
+    SystemMaxUse = "100M";
+    SystemKeepFree = "500M";
+    RuntimeMaxUse = "50M";
+    MaxRetentionSec = "2weeks";
+  };
 }

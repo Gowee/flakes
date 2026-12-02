@@ -49,6 +49,10 @@
         type = "ed25519";
         path = "/persist/etc/ssh/ssh_host_ed25519_key";
       }
+      {
+        type = "mldsa44-ed25519";
+        path = "/persist/etc/ssh/ssh_host_mldsa44_ed25519_key";
+      }
     ];
     settings = {
       PermitRootLogin = "prohibit-password";
@@ -110,14 +114,12 @@
     "min-free" = 200 * 1024 * 1024;
   };
 
-  services.journald = {
-    storage = "persistent";
-    extraConfig = lib.mkForce ''
-      SystemMaxUse=100M
-      SystemKeepFree=100M
-      RuntimeMaxUse=50M
-      MaxRetentionSec=2weeks
-    '';
+  services.journald.settings.Journal = {
+    Storage = "persistent";
+    SystemMaxUse = lib.mkForce "100M";
+    SystemKeepFree = lib.mkForce "100M";
+    RuntimeMaxUse = lib.mkForce "50M";
+    MaxRetentionSec = lib.mkForce "2weeks";
   };
 
   nix.gc.options = lib.mkForce "--delete-older-than 7d";

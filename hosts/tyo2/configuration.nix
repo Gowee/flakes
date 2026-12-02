@@ -103,7 +103,6 @@
   boot.initrd.luks.devices.cryptroot = {
     device = "/dev/disk/by-partlabel/disk-main-root";
     keyFile = "/tmp/luks-key";
-    preLVM = true;
   };
 
   keywa-pin = {
@@ -141,15 +140,12 @@
 
   # Journald: persist to /var/log/journal (paired with impermanence above),
   # cap size to keep disk usage bounded on the 1GB VPS.
-  # NixOS 26.x exposes only a few journald options; size caps via extraConfig.
-  services.journald = {
-    storage = "persistent";
-    extraConfig = ''
-      SystemMaxUse=200M
-      SystemKeepFree=100M
-      RuntimeMaxUse=50M
-      MaxRetentionSec=2weeks
-    '';
+  services.journald.settings.Journal = {
+    Storage = "persistent";
+    SystemMaxUse = "200M";
+    SystemKeepFree = "100M";
+    RuntimeMaxUse = "50M";
+    MaxRetentionSec = "2weeks";
   };
   services.openssh = {
     enable = true;
@@ -162,6 +158,10 @@
       {
         type = "ed25519";
         path = "/persist/etc/ssh/ssh_host_ed25519_key";
+      }
+      {
+        type = "mldsa44-ed25519";
+        path = "/persist/etc/ssh/ssh_host_mldsa44_ed25519_key";
       }
     ];
     settings = {

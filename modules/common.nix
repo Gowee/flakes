@@ -24,6 +24,7 @@
     conntrack-tools
   ];
 
+  boot.kernelPackages = pkgs.linuxPackages_latest;
   boot.kernelModules = [ "nf_conntrack" ];
   boot.kernel.sysctl."net.netfilter.nf_conntrack_max" = 65536;
 

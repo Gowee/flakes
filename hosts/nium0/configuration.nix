@@ -62,14 +62,12 @@
 
   services.vnstat.enable = true;
 
-  services.journald = {
-    storage = "persistent";
-    extraConfig = ''
-      SystemMaxUse=200M
-      SystemKeepFree=100M
-      RuntimeMaxUse=50M
-      MaxRetentionSec=2weeks
-    '';
+  services.journald.settings.Journal = {
+    Storage = "persistent";
+    SystemMaxUse = "200M";
+    SystemKeepFree = "100M";
+    RuntimeMaxUse = "50M";
+    MaxRetentionSec = "2weeks";
   };
   services.openssh = {
     enable = true;
@@ -82,6 +80,10 @@
       {
         type = "ed25519";
         path = "/persist/etc/ssh/ssh_host_ed25519_key";
+      }
+      {
+        type = "mldsa44-ed25519";
+        path = "/persist/etc/ssh/ssh_host_mldsa44_ed25519_key";
       }
     ];
     settings = {
