@@ -185,6 +185,12 @@ in
       default = config.services.gravity.enable or false;
       description = "Gracefully stop Gravity units when capped and start them again on rollover.";
     };
+
+    showOnLogin = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Print traffic-cap status once when starting an interactive login shell.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -198,6 +204,24 @@ in
     boot.kernelModules = [ "sch_tbf" ];
 
     environment.systemPackages = [ trafficCapCli ];
+
+    programs.fish.loginShellInit = lib.mkIf cfg.showOnLogin ''
+      if status is-interactive
+        set -l _traffic_cap_line (${trafficCapCli}/bin/traffic-cap 2>/dev/null); and test -n "$_traffic_cap_line"; and printf '[traffic-cap] %s\n' "$_traffic_cap_line"
+        true
+      end
+    '';
+
+    programs.bash.loginShellInit = lib.mkIf cfg.showOnLogin ''
+      case $- in
+        *i*)
+          if _traffic_cap_line=$(${trafficCapCli}/bin/traffic-cap 2>/dev/null) && [ -n "$_traffic_cap_line" ]; then
+            printf '[traffic-cap] %s\n' "$_traffic_cap_line"
+          fi
+          unset _traffic_cap_line
+          ;;
+      esac
+    '';
 
     services.vnstat.settings = {
       UpdateInterval = lib.mkDefault 15;
