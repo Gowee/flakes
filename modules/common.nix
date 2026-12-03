@@ -1,37 +1,50 @@
-{ pkgs, ... }:
+{ config, lib, pkgs, ... }:
+let
+  cfg = config.modules.common;
+in
 {
-  environment.systemPackages = with pkgs; [
-    # DNS utility
-    ldns
+  options.modules.common = {
+    minimal = lib.mkEnableOption "reduced package footprint (omit vim/nmap and use fishMinimal)";
+  };
 
-    # Suggested utilities
-    nmap
-    htop # interactive process viewer
-    # ncdu # disk usage analyzer
-    # tshark # terminal-based wireshark
-    strace # system call tracer
-    lsof # list open files
+  config = {
+    environment.systemPackages = with pkgs; [
+      # DNS utility
+      ldns
 
-    vim
-    tmux
-    curl
-    # git
-    bandwhich
-    iperf3
-    tcpdump
-    mtr
-    jq
-    conntrack-tools
-  ];
+      # Suggested utilities
+      htop # interactive process viewer
+      # ncdu # disk usage analyzer
+      # tshark # terminal-based wireshark
+      strace # system call tracer
+      lsof # list open files
 
-  boot.kernelPackages = pkgs.linuxPackages_latest;
-  boot.kernelModules = [ "nf_conntrack" ];
-  boot.kernel.sysctl."net.netfilter.nf_conntrack_max" = 65536;
+      tmux
+      curl
+      # git
+      bandwhich
+      iperf3
+      tcpdump
+      mtr
+      jq
+      conntrack-tools
+    ] ++ lib.optionals (!cfg.minimal) [
+      nmap
+      vim
+    ];
 
-  services.vnstat.enable = true;
+    boot.kernelPackages = pkgs.linuxPackages_latest;
+    boot.kernelModules = [ "nf_conntrack" ];
+    boot.kernel.sysctl."net.netfilter.nf_conntrack_max" = 65536;
 
-  programs.fish.enable = true;
+    services.vnstat.enable = true;
 
-  users.defaultUserShell = pkgs.fish;
-  users.users.root.shell = pkgs.fish;
+    programs.fish = {
+      enable = true;
+      package = lib.mkIf cfg.minimal (lib.mkDefault pkgs.fishMinimal);
+    };
+
+    users.defaultUserShell = lib.mkOverride 900 (if cfg.minimal then pkgs.fishMinimal else pkgs.fish);
+    users.users.root.shell = lib.mkOverride 900 (if cfg.minimal then pkgs.fishMinimal else pkgs.fish);
+  };
 }
