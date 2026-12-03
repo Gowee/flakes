@@ -43,7 +43,7 @@ log_warn_once() {
 }
 
 has_our_qdisc() {
-  tc qdisc show dev "$IFACE" root 2>/dev/null | grep -q "qdisc tbf 1: root"
+  [[ "$(tc qdisc show dev "$IFACE" root 2>/dev/null)" == *"qdisc tbf 1: root"* ]]
 }
 
 apply_tc_cap() {

@@ -60,6 +60,11 @@ in
 
     boot.kernelModules = [ "sch_tbf" ];
 
+    services.vnstat.settings = {
+      UpdateInterval = lib.mkDefault 15;
+      SaveInterval = lib.mkDefault 1;
+    };
+
     systemd.services = {
       traffic-cap = {
         description = "Outbound Traffic Cap";
@@ -69,7 +74,6 @@ in
         wantedBy = [ "multi-user.target" ];
         path = with pkgs; [
           coreutils
-          gnugrep
           iproute2
           jq
           vnstat

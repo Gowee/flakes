@@ -110,7 +110,7 @@
   services.traffic-cap = {
     enable = true;
     interface = "eth0";
-    limitGiB = 190;
+    limitGiB = 195;
     rate = "256kbit";
     burst = "16kb";
   };
