@@ -9,6 +9,7 @@
     self.nixosModules.gravity
     self.nixosModules.common
     self.nixosModules.beszel
+    self.nixosModules.traffic-cap
     self.nixosModules.nix-maintenance
     inputs.sops-nix.nixosModules.sops
     inputs.disko.nixosModules.disko

@@ -107,59 +107,12 @@
     };
   };
 
-  systemd.services.traffic-cap = {
-    description = "Traffic Cap";
-    after = [ "vnstat.service" ];
-    wants = [ "vnstat.service" ];
-    serviceConfig = {
-      Type = "oneshot";
-      ExecStart = pkgs.writeShellScript "traffic-cap" ''
-        #!/bin/sh
-        set -euo pipefail
-        # Plan: 220GiB/mo free, 2000Mbps port. Cap = 190GiB outbound to leave headroom.
-        # vnstat JSON returns bytes.
-        LIMIT_GIB=190
-        LIMIT_BYTES=$((LIMIT_GIB * 1024 * 1024 * 1024))
-
-        # Fail-safe: if measurement fails, block conservatively.
-        if ! TX_BYTES=$(${pkgs.vnstat}/bin/vnstat -i eth0 --json m 2>/dev/null \
-          | ${pkgs.jq}/bin/jq -r '.interfaces[0].traffic.month[-1].tx' 2>/dev/null); then
-          echo "WARN: traffic measurement failed, blocking eth0 conservatively"
-          ${pkgs.iproute2}/bin/ip link set eth0 down
-          exit 0
-        fi
-
-        # Numeric guard against schema drift / garbage.
-        case "$TX_BYTES" in
-          ""|*[!0-9]*) echo "WARN: non-numeric traffic value: $TX_BYTES, blocking eth0 conservatively"
-            ${pkgs.iproute2}/bin/ip link set eth0 down
-            exit 0
-            ;;
-        esac
-
-        MIB=$(( TX_BYTES / 1024 / 1024 ))
-        PERCENT=$(( TX_BYTES * 100 / LIMIT_BYTES ))
-        echo "outbound traffic: ''${TX_BYTES} bytes (''${MIB} MiB), ''${PERCENT}% of ''${LIMIT_GIB}GiB cap"
-        if [ "$TX_BYTES" -gt "$LIMIT_BYTES" ]; then
-          ${pkgs.iproute2}/bin/ip link set eth0 down && echo "eth0 DOWN"
-        else
-          ${pkgs.iproute2}/bin/ip link set eth0 up && echo "eth0 UP"
-        fi
-      '';
-    };
-  };
-
-  systemd.timers.traffic-cap = {
-    description = "Run traffic cap check every 15 seconds";
-    after = [ "vnstat.service" ];
-    wants = [ "vnstat.service" ];
-    timerConfig = {
-      OnBootSec = "0";
-      OnUnitActiveSec = "15s";
-      AccuracySec = "1s";
-      RandomizedDelaySec = 0;
-    };
-    wantedBy = [ "timers.target" ];
+  services.traffic-cap = {
+    enable = true;
+    interface = "eth0";
+    limitGiB = 190;
+    rate = "256kbit";
+    burst = "16kb";
   };
 
   # ── Network ────────────────────────────────────────────────────────────

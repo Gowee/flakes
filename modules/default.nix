@@ -10,4 +10,5 @@
   keywa-pin = import ./keywa-pin;
   keywa-sops = import ./keywa-sops;
   beszel = import ./beszel;
+  traffic-cap = import ./traffic-cap;
 }
