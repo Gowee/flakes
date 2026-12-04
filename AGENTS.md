@@ -38,7 +38,7 @@ modules/
 - **`infraDomain = "rua.st"`.** Threaded through Colmena `meta`, `specialArgs`, and cross-service URLs. Don't re-stringify `"rua.st"` elsewhere.
 - **`colmenaHive = inputs.colmena.lib.makeHive { ... }`.** Single source of truth for hosts — defined once. `meta.specialArgs = { inherit self inputs; inherit infraDomain; }` flows to every host's NixOS eval. Host entries use function form `{ ... }: { ... }` per Colmena 0.5 convention.
 - **`nixosConfigurations = self.colmenaHive.nodes`.** Derived from the hive; no duplicate `nixosSystem` calls. Build-image script still references `.#nixosConfigurations.<host>.config.system.build.diskoImagesScript`.
-- **`packages.build-luks-${name}-image`.** One per `luksHosts` entry. For keywa-pin hosts, fetches the LUKS key from keywa (15-min timeout, Telegram-approved) via `--pre-format-files` and bakes a host-scoped `sops.age` key into `/persist/var/lib/sops.key` for first-boot decryption.
+- **`packages.build-${name}-image` / `packages.build-luks-${name}-image`.** Custom wrapper factory (`build-image` in `flake.nix`) emitting `build-${name}-image` for every `hostNames` entry and `build-luks-${name}-image` for `luksHosts`. Calls `diskoImagesScript` with `--post-format-files` to bake `$HOME/.config/sops/age/${name}-key.txt` (overridable via `SOPS_KEY`) to `config.sops.age.keyFile` for unattended first-boot decryption, and for `keywa-pin` hosts also fetches the LUKS key from keywa (15-min timeout, Telegram-approved) via `--pre-format-files`. Note: `disko` itself does **not** inject `sops.key` or LUKS keys when invoked directly.
 
 Colmena `keys."sops.key".keyCommand` prefers per-host age keys (`$HOME/.config/sops/age/${name}-key.txt`), falls back to the shared `keys.txt`. `destDir` is derived from `config.sops.age.keyFile` (the host's `configuration.nix` is the single source of truth for the upload path).
 
@@ -132,7 +132,17 @@ ssh root@<host> 'ip -6 route delete blackhole default table localsid; systemctl 
 
 ### Bootstrap a host with `disko` raw image + `dd`
 
-`packages.build-${name}-image` (and `build-luks-${name}-image` for `luksHosts`) builds `main.raw` in `$PWD` and bakes `~/.config/sops/age/${name}-key.txt` to `config.sops.age.keyFile` via `--post-format-files`. Build from a disk-backed directory (avoid `tmpfs` `/tmp` if tight on RAM), then stream-flash over SSH:
+Choose the image-build command intentionally based on how `main.raw` will be transferred and whether the host uses `keywa-pin` LUKS:
+
+| Method | Command | Injects credentials? | Safe for untrusted channel? | First-boot behavior |
+|---|---|---|---|---|
+| **Custom flake wrapper** | `nix run .#build-<host>-image` (or `build-luks-<host>-image`) | **Yes** — bakes `~/.config/sops/age/<host>-key.txt` in plaintext to `config.sops.age.keyFile` via `--post-format-files` (and `--pre-format-files` LUKS key for `keywa-pin`) | **No** — image contains plaintext `sops.key` alongside `/nix/store/*-secrets.yaml` (decryptable offline, including shared `modules/*` secrets) | Unattended `sops-install-secrets` works immediately on boot |
+| **Direct `disko`** | `nix build .#nixosConfigurations.<host>.config.system.build.diskoImagesScript && ./result` (or `SOPS_KEY=/nonexistent` with wrapper; `diskoImages` also works via `nix build`) | **No** — NixOS closure + encrypted `secrets.yaml` only (`disko` never reads `~/.config/sops/age`) | **Yes** (only `root` `$6$` crypt hash + public keys in closure) | Host boots + accepts SSH via `authorized_keys`; `sops`-backed services stay down until `sops.key` is uploaded via SSH or `colmena apply` |
+
+> [!WARNING]
+> Only use `build-<host>-image` when transferring `main.raw` over a trusted, encrypted channel (e.g., SSH stream-flash below, WireGuard, or client-side encrypted upload). If shipping `main.raw` over an untrusted/public link (e.g., temporary OSS/HTTP download), build with direct `diskoImagesScript` (or `SOPS_KEY=/nonexistent`) and deploy `sops.key` separately after boot.
+
+Build `main.raw` in `$PWD` from a disk-backed directory (avoid `tmpfs` `/tmp` if tight on RAM), then stream-flash over SSH:
 
 ```bash
 zstd -T0 -c main.raw | ssh <user>@<host> 'sudo sh -e -c "
