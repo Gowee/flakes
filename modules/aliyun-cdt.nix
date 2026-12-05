@@ -1,0 +1,256 @@
+# Shared baseline profile for minimal Aliyun CDT ECS instances (tyo3, tyo4, tyo5):
+#   - 2C / 0.5 GiB (ecs.e-c4m1.large), sub-1 GiB BIOS GRUB + btrfs disko image
+#   - Impermanence (tmpfs / + /persist) with online first-boot disk expansion
+#   - IPv4 DHCP only, gowee-isolated Gravity overlay, 195 GiB outbound traffic-cap
+#
+# Per-host configuration.nix only needs:
+#   - networking.hostName, system.stateVersion
+#   - sops.defaultSopsFile + sops.secrets.ipsec
+#   - services.gravity.{divi.prefix,srv6.prefix,address,bird.prefix}
+{ config, lib, pkgs, modulesPath, specialArgs, infraDomain, ... }:
+
+{
+  imports = with specialArgs; [
+    (modulesPath + "/profiles/minimal.nix")
+    self.nixosModules.cachix
+    self.nixosModules.hysteria2
+    self.nixosModules.shadowsocks
+    self.nixosModules.gravity
+    self.nixosModules.common
+    self.nixosModules.beszel
+    self.nixosModules.traffic-cap
+    self.nixosModules.nix-maintenance
+    self.nixosModules.config-revision
+    inputs.sops-nix.nixosModules.sops
+    inputs.disko.nixosModules.disko
+    inputs.impermanence.nixosModules.impermanence
+  ];
+
+  # ── Identity & locale ─────────────────────────────────────────────────
+  networking.domain = infraDomain;
+  time.timeZone = lib.mkDefault "Asia/Taipei";
+  i18n.supportedLocales = [ "en_US.UTF-8/UTF-8" ];
+
+  # ── Bootloader — GRUB on BIOS (GPT + EF02) ────────────────────────────
+  boot.loader.grub.enable = true;
+  boot.loader.grub.configurationLimit = lib.mkForce 1;
+
+  # ── Kernel & zram swap ────────────────────────────────────────────────
+  boot.initrd.availableKernelModules = [
+    "virtio_pci"
+    "virtio_net"
+    "virtio_blk"
+  ];
+
+  boot.kernel.sysctl = {
+    "vm.swappiness" = 100;
+    "net.ipv4.tcp_syncookies" = true;
+  };
+
+  zramSwap = {
+    enable = true;
+    algorithm = "zstd";
+    memoryPercent = 100;
+    priority = 100;
+  };
+
+  # ── Disko: GPT + BIOS + btrfs (no LUKS), sub-1 GiB image ──────────────
+  # Use compress-force=zstd on @boot as well as @nix (GRUB 2.14 supports btrfs zstd).
+  disko.devices = {
+    disk = {
+      main = {
+        type = "disk";
+        device = "/dev/vda";
+        imageSize = lib.mkDefault "950M";
+        content = {
+          type = "gpt";
+          partitions = {
+            boot = {
+              size = "1M";
+              type = "EF02";
+            };
+            root = {
+              size = "100%";
+              content = {
+                type = "btrfs";
+                extraArgs = [ "-f" "-m" "single" ];
+                subvolumes = {
+                  "/@boot" = {
+                    mountOptions = [ "compress-force=zstd" "noatime" ];
+                    mountpoint = "/boot";
+                  };
+                  "/@nix" = {
+                    mountOptions = [ "compress-force=zstd" "noatime" ];
+                    mountpoint = "/nix";
+                  };
+                  "/@persist" = {
+                    mountOptions = [ "compress=zstd" ];
+                    mountpoint = "/persist";
+                  };
+                };
+              };
+            };
+          };
+        };
+      };
+    };
+    nodev."/" = {
+      fsType = "tmpfs";
+      mountOptions = [ "size=384M" "mode=755" "nodev" "nosuid" ];
+    };
+  };
+
+  swapDevices = [ ];
+  fileSystems."/persist".neededForBoot = true;
+
+  # Relocate GPT backup header to end of target disk, grow partition 2 online, and resize btrfs.
+  systemd.services.expand-disk = {
+    description = "Expand btrfs partition and filesystem on first boot";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "local-fs.target" ];
+    unitConfig.ConditionFirstBoot = "yes";
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = pkgs.writeShellScript "expand-disk" ''
+        set -eu
+        ${pkgs.util-linux}/bin/sfdisk --relocate gpt-bak-std /dev/vda || true
+        echo ", +" | ${pkgs.util-linux}/bin/sfdisk --no-reread -N 2 /dev/vda || true
+        ${pkgs.util-linux}/bin/partx -u /dev/vda || true
+        ${pkgs.btrfs-progs}/bin/btrfs filesystem resize max /persist
+      '';
+    };
+  };
+
+  # ── SOPS ──────────────────────────────────────────────────────────────
+  sops.age = {
+    keyFile = "/persist/var/lib/sops.key";
+    generateKey = false;
+  };
+
+  # ── Minimal footprint & remote-build tuning ───────────────────────────
+  modules.common.minimal = lib.mkDefault true;
+  environment.systemPackages = with pkgs; [
+    amp
+  ];
+
+  # Managed remotely via Colmena with max-jobs = 0; omit python3-heavy rebuild/installer tools.
+  system.tools.nixos-rebuild.enable = false;
+  system.disableInstallerTools = true;
+
+  nix.settings = {
+    max-jobs = 0;
+    "min-free" = 200 * 1024 * 1024;
+  };
+
+  nix.gc = {
+    dates = lib.mkForce "daily";
+    options = lib.mkForce "--delete-older-than 3d";
+  };
+
+  services.journald.settings.Journal = {
+    Storage = "persistent";
+    SystemMaxUse = lib.mkForce "16M";
+    SystemKeepFree = lib.mkForce "300M";
+    RuntimeMaxUse = lib.mkForce "20M";
+    MaxRetentionSec = lib.mkForce "1week";
+  };
+
+  # ── Services ──────────────────────────────────────────────────────────
+  services.openssh = {
+    enable = true;
+    hostKeys = [
+      {
+        type = "rsa";
+        bits = 4096;
+        path = "/persist/etc/ssh/ssh_host_rsa_key";
+      }
+      {
+        type = "ed25519";
+        path = "/persist/etc/ssh/ssh_host_ed25519_key";
+      }
+      {
+        type = "mldsa44-ed25519";
+        path = "/persist/etc/ssh/ssh_host_mldsa44_ed25519_key";
+      }
+    ];
+    settings = {
+      PermitRootLogin = "prohibit-password";
+      PasswordAuthentication = false;
+      KbdInteractiveAuthentication = false;
+    };
+  };
+
+  services.hysteria2.listen = ":443";
+
+  services.gravity = {
+    enable = true;
+    reload.enable = true;
+    divi = {
+      enable = true;
+      oif = "eth0";
+    };
+    srv6.enable = true;
+    bird = {
+      enable = true;
+      rxcost = 16;
+    };
+    ipsec = {
+      enable = true;
+      organization = "gowee-isolated";
+      commonName = config.networking.hostName;
+      port = 13000;
+      interfaces = [ "eth0" ];
+      endpoints = [
+        { serialNumber = "0"; addressFamily = "ip4"; }
+        { serialNumber = "1"; addressFamily = "ip6"; }
+      ];
+    };
+  };
+
+  services.traffic-cap = {
+    enable = true;
+    interface = "eth0";
+    limitGiB = 195;
+    rate = "256kbit";
+    burst = "16kb";
+  };
+
+  # ── Network (IPv4 DHCP only; IPv6 kernel stack stays for gravity) ─────
+  networking.firewall.enable = false;
+  networking.useNetworkd = true;
+  networking.useDHCP = false;
+  networking.usePredictableInterfaceNames = false;
+
+  systemd.network.networks.ethernet = {
+    matchConfig.Name = [ "en*" "eth*" ];
+    networkConfig = {
+      DHCP = "ipv4";
+      IPv6AcceptRA = false;
+    };
+    linkConfig.RequiredForOnline = true;
+  };
+
+  # ── User ──────────────────────────────────────────────────────────────
+  users.users.root.hashedPassword = "$6$sHUuTusLRCigrGWD$.JpdnLij7uXpkZ0ORWP3urxfiOdgZD9I.kXJxMnGjLJrz49Bav9npRw.iO64HXbU8f3OX.S7eZ9lrubmyPTUW.";
+  users.users.root.openssh.authorizedKeys.keys = [
+    "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBOVTLe5ElQ9zegq5F99LWvi4S5YlH5J0tut+Jxwp/FaNZmgSK6uEY7ySu4r/dKn+dwIwHEej152BMZO2/hGjhmw="
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICBDijuXohDJEgkv9izzEGJ1vLx/4sSs00aDq3RAI7bj"
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPKJtITC6SV5Og1+G9qNkqbAojHCtuxi+4GKRMMW+yHl"
+  ];
+  users.mutableUsers = false;
+
+  # ── Impermanence ──────────────────────────────────────────────────────
+  environment.persistence."/persist" = {
+    hideMounts = true;
+    directories = [
+      "/var/lib/gravity"
+      "/var/lib/vnstat"
+      "/var/lib/nixos"
+      "/var/log/journal"
+    ];
+    files = [
+      "/etc/machine-id"
+    ];
+  };
+}
