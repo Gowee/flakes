@@ -26,6 +26,16 @@ creation_rules:
     - age:
       - *primary
       - *fra0
+  - path_regex: modules/(hysteria2|shadowsocks|telegraf)/.*
+    key_groups:
+    - age:
+      - *primary
+      - *svr1
+      - *tyo2
+      - *nah0
+      - *nium0
+      - *fra0
+      - *nah1
   - path_regex: modules/.*
     key_groups:
     - age:

@@ -13,8 +13,6 @@
   imports = with specialArgs; [
     (modulesPath + "/profiles/minimal.nix")
     self.nixosModules.cachix
-    self.nixosModules.hysteria2
-    self.nixosModules.shadowsocks
     self.nixosModules.gravity
     self.nixosModules.common
     self.nixosModules.beszel
@@ -180,8 +178,6 @@
       KbdInteractiveAuthentication = false;
     };
   };
-
-  services.hysteria2.listen = ":443";
 
   services.gravity = {
     enable = true;
