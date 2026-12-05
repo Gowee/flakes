@@ -11,6 +11,7 @@ let
     ];
     text = ''
       IFACE=${lib.escapeShellArg cfg.interface}
+      MODE=${lib.escapeShellArg cfg.mode}
       LIMIT_GIB=${toString cfg.limitGiB}
       CAP_RATE=${lib.escapeShellArg cfg.rate}
       DEFAULT_INTERVAL=${toString cfg.intervalSeconds}
@@ -20,8 +21,8 @@ let
       usage() {
         cat <<EOF
       Usage: traffic-cap [-w [seconds]] [-h]
-        (no args)        Show current monthly outbound traffic and cap status
-        -w, --watch [s]  Watch live outbound traffic every s seconds (default: ''${DEFAULT_INTERVAL}s)
+        (no args)        Show current monthly traffic and cap status (mode: $MODE)
+        -w, --watch [s]  Watch live traffic every s seconds (default: ''${DEFAULT_INTERVAL}s)
         -h, --help       Show this help
       EOF
       }
@@ -57,20 +58,33 @@ let
 
       trap 'exit 0' INT TERM
 
+      live_counter() {
+        local stat="$1" base="$2" prev="$3" cur=""
+        if { read -r cur <"/sys/class/net/$IFACE/statistics/$stat"; } 2>/dev/null \
+          && [[ -n "$cur" && "$cur" != *[!0-9]* ]] \
+          && (( cur >= prev )); then
+          printf '%s' "$((base + cur - prev))"
+        else
+          printf '%s' "$base"
+        fi
+      }
+
       read_snapshot() {
-        local m="" mtx="" ptx="" cap="" cur_tx="" live_tx="" status=""
-        if [ ! -r "$STATE_FILE" ] || ! IFS=$'\t' read -r m mtx ptx cap <"$STATE_FILE" 2>/dev/null; then
+        local m="" mrx="" prx="" mtx="" ptx="" cap="" live_rx="" live_tx="" eff="" status=""
+        if [ ! -r "$STATE_FILE" ] || ! IFS=$'\t' read -r m mrx prx mtx ptx cap <"$STATE_FILE" 2>/dev/null; then
           return 1
         fi
-        if [[ -z "$m" || -z "$mtx" || "$mtx" == *[!0-9]* || -z "$ptx" || "$ptx" == *[!0-9]* ]]; then
+        if [[ -z "$m" || ! "$mrx" =~ ^(0|[1-9][0-9]*)$ || ! "$prx" =~ ^(0|[1-9][0-9]*)$ \
+          || ! "$mtx" =~ ^(0|[1-9][0-9]*)$ || ! "$ptx" =~ ^(0|[1-9][0-9]*)$ ]]; then
           return 1
         fi
 
-        live_tx="$mtx"
-        if { read -r cur_tx <"/sys/class/net/$IFACE/statistics/tx_bytes"; } 2>/dev/null \
-          && [[ -n "$cur_tx" && "$cur_tx" != *[!0-9]* ]] \
-          && (( cur_tx >= ptx )); then
-          live_tx=$((mtx + cur_tx - ptx))
+        live_rx=$(live_counter rx_bytes "$mrx" "$prx")
+        live_tx=$(live_counter tx_bytes "$mtx" "$ptx")
+        if [[ "$MODE" == "max" ]] && (( live_rx > live_tx )); then
+          eff="$live_rx"
+        else
+          eff="$live_tx"
         fi
 
         if [[ "$cap" == "1" || -e "$CAPPED_FILE" ]]; then
@@ -78,27 +92,37 @@ let
         else
           status="OK"
         fi
-        printf '%s\t%s\t%s\n' "$m" "$live_tx" "$status"
+        printf '%s\t%s\t%s\t%s\t%s\n' "$m" "$eff" "$live_rx" "$live_tx" "$status"
       }
 
       format_line() {
-        local m="$1" bytes="$2" status="$3" prev_bytes="$4" dt="$5" prefix="$6"
-        awk -v m="$m" -v b="$bytes" -v lim="$LIMIT_GIB" -v st="$status" \
-            -v pb="$prev_bytes" -v dt="$dt" -v pfx="$prefix" '
+        local m="$1" bytes="$2" rx_bytes="$3" tx_bytes="$4" status="$5" \
+          prev_rx="$6" prev_tx="$7" dt="$8" prefix="$9"
+        LC_ALL=C awk -v m="$m" -v b="$bytes" -v rxb="$rx_bytes" -v txb="$tx_bytes" -v mode="$MODE" \
+            -v lim="$LIMIT_GIB" -v st="$status" -v prx="$prev_rx" -v ptx="$prev_tx" -v dt="$dt" -v pfx="$prefix" '
+          function fmt_rate(bps) {
+            mbps = (bps * 8.0) / 1000000.0
+            if (bps >= 1048576.0) {
+              return sprintf("%.2f MiB/s (%.2f Mbps)", bps / 1048576.0, mbps)
+            }
+            return sprintf("%.1f KiB/s (%.2f Mbps)", bps / 1024.0, mbps)
+          }
           BEGIN {
             gib = b / 1073741824.0
             pct = (b * 100.0) / (lim * 1073741824.0)
-            rate_str = ""
-            if (dt > 0 && pb >= 0 && b >= pb) {
-              bps = (b - pb) / dt
-              mbps = (bps * 8.0) / 1000000.0
-              if (bps >= 1048576.0) {
-                rate_str = sprintf(" | rate=%.2f MiB/s (%.2f Mbps)", bps / 1048576.0, mbps)
-              } else {
-                rate_str = sprintf(" | rate=%.1f KiB/s (%.2f Mbps)", bps / 1024.0, mbps)
-              }
+            detail = ""
+            if (mode == "max") {
+              detail = sprintf(", max: in=%.2f out=%.2f GiB", rxb / 1073741824.0, txb / 1073741824.0)
             }
-            printf "%s%s: %.2f / %d GiB (%.1f%%)%s | status=%s\n", pfx, m, gib, lim, pct, rate_str, st
+            rate_str = ""
+            if (mode == "max") {
+              if (dt > 0 && prx >= 0 && rxb >= prx && ptx >= 0 && txb >= ptx) {
+                rate_str = sprintf(" | rate: in=%s out=%s", fmt_rate((rxb - prx) / dt), fmt_rate((txb - ptx) / dt))
+              }
+            } else if (dt > 0 && ptx >= 0 && txb >= ptx) {
+              rate_str = " | rate=" fmt_rate((txb - ptx) / dt)
+            }
+            printf "%s%s: %.2f / %d GiB (%.1f%%%s)%s | status=%s\n", pfx, m, gib, lim, pct, detail, rate_str, st
           }'
       }
 
@@ -111,28 +135,31 @@ let
           fi
           exit 1
         fi
-        IFS=$'\t' read -r m live_tx status <<<"$snap"
-        format_line "$m" "$live_tx" "$status" -1 0 ""
+        IFS=$'\t' read -r m eff live_rx live_tx status <<<"$snap"
+        format_line "$m" "$eff" "$live_rx" "$live_tx" "$status" -1 -1 0 ""
         exit 0
       fi
 
-      prev_sample=-1
+      prev_rx=-1
+      prev_tx=-1
       prev_ts=""
       while true; do
         now_ts="$EPOCHREALTIME"
         printf -v now_hms '%(%H:%M:%S)T ' -1
         if snap=$(read_snapshot); then
-          IFS=$'\t' read -r m live_tx status <<<"$snap"
+          IFS=$'\t' read -r m eff live_rx live_tx status <<<"$snap"
           dt=0
           if [[ -n "$prev_ts" ]]; then
-            dt=$(awk -v a="$now_ts" -v b="$prev_ts" 'BEGIN { printf "%.6f", a - b }')
+            dt=$(LC_ALL=C awk -v a="$now_ts" -v b="$prev_ts" 'BEGIN { printf "%.6f", a - b }')
           fi
-          format_line "$m" "$live_tx" "$status" "$prev_sample" "$dt" "$now_hms"
-          prev_sample="$live_tx"
+          format_line "$m" "$eff" "$live_rx" "$live_tx" "$status" "$prev_rx" "$prev_tx" "$dt" "$now_hms"
+          prev_rx="$live_rx"
+          prev_tx="$live_tx"
           prev_ts="$now_ts"
         else
           echo "''${now_hms}waiting for traffic-cap state..."
-          prev_sample=-1
+          prev_rx=-1
+          prev_tx=-1
           prev_ts=""
         fi
         sleep "$interval"
@@ -142,24 +169,30 @@ let
 in
 {
   options.services.traffic-cap = {
-    enable = lib.mkEnableOption "real-time outbound traffic cap daemon";
+    enable = lib.mkEnableOption "real-time traffic cap daemon";
 
     interface = lib.mkOption {
       type = lib.types.str;
       default = "eth0";
-      description = "Network interface whose outbound traffic is measured and shaped.";
+      description = "Network interface whose traffic is measured and shaped.";
+    };
+
+    mode = lib.mkOption {
+      type = lib.types.enum [ "outbound" "max" ];
+      default = "outbound";
+      description = "Traffic accounting mode: outbound (tx only) or max (max of monthly inbound and outbound). In max mode, inbound trips still enforce egress shaping + Gravity shutdown.";
     };
 
     limitGiB = lib.mkOption {
       type = lib.types.ints.positive;
       default = 190;
-      description = "Monthly outbound limit in GiB.";
+      description = "Monthly traffic limit in GiB.";
     };
 
     rate = lib.mkOption {
       type = lib.types.str;
       default = "256kbit";
-      description = "Global egress rate limit applied via tc tbf when capped.";
+      description = "Egress rate limit applied via tc tbf when capped (paired with Gravity shutdown when manageGravity is true).";
     };
 
     burst = lib.mkOption {
@@ -230,7 +263,7 @@ in
 
     systemd.services = {
       traffic-cap = {
-        description = "Outbound Traffic Cap";
+        description = "Traffic Cap";
         after = [ "vnstat.service" ifaceDevice ];
         wants = [ "vnstat.service" ];
         bindsTo = [ ifaceDevice ];
@@ -243,6 +276,7 @@ in
         ];
         environment = {
           TRAFFIC_CAP_IFACE = cfg.interface;
+          TRAFFIC_CAP_MODE = cfg.mode;
           TRAFFIC_CAP_LIMIT_GIB = toString cfg.limitGiB;
           TRAFFIC_CAP_RATE = cfg.rate;
           TRAFFIC_CAP_BURST = cfg.burst;

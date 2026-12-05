@@ -1,7 +1,7 @@
 # Shared baseline profile for minimal Aliyun CDT ECS instances (tyo3, tyo4, tyo5):
 #   - 2C / 0.5 GiB (ecs.e-c4m1.large), sub-1 GiB BIOS GRUB + btrfs disko image
 #   - Impermanence (tmpfs / + /persist) with online first-boot disk expansion
-#   - IPv4 DHCP only, gowee-isolated Gravity overlay, 195 GiB outbound traffic-cap
+#   - IPv4 DHCP only, gowee-isolated Gravity overlay, 195 GiB max(in/out) traffic-cap
 #
 # Per-host configuration.nix only needs:
 #   - networking.hostName, system.stateVersion
@@ -211,6 +211,7 @@
   services.traffic-cap = {
     enable = true;
     interface = "eth0";
+    mode = "max";
     limitGiB = 195;
     rate = "256kbit";
     burst = "16kb";
