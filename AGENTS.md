@@ -1,15 +1,19 @@
 # Agent Guide — Flakes Workspace
 
-Multi-host NixOS configuration using **Nix Flakes**, **Colmena**, **sops-nix**, **disko**, and **impermanence** (tyo2). Deployed to VPS hosts under the `rua.st` domain.
+Multi-host NixOS configuration using **Nix Flakes**, **Colmena**, **sops-nix**, **disko**, and **impermanence** (`tyo2`, `tyo3`, `tyo4`, `tyo5`). Deployed to VPS hosts under the `rua.st` domain.
 
 ## Hosts
 
-| Host | Role | Special |
+| Host | Status | Special |
 |---|---|---|
-| `svr1` | Shanghai TZ | grafana, podman, influxdb2 |
-| `nah0` | Shanghai TZ | gateway enabled |
-| `tyo2` | Tokyo TZ | **impermanence + keywa-pin + dedicated IPSec key** |
-| `bud0` | Decommissioned — comment kept in flake.nix, dir retained | |
+| `nah0` | Active | Shanghai TZ, gateway enabled |
+| `nah1` | Active | Shanghai TZ, gravity exit |
+| `tyo2` | Active | Tokyo, **impermanence (`@tmp`) + keywa-pin + dedicated IPSec key** |
+| `nium0` | Active | `keywa-sops` (`aliyun` CLI host) |
+| `tyo3` | Active | Aliyun CDT Tokyo (`modules/aliyun-cdt.nix`, impermanence `tmpfs /`) |
+| `tyo4` | Active | Aliyun CDT Tokyo (`modules/aliyun-cdt.nix`, impermanence `tmpfs /`) |
+| `tyo5` | Active | Aliyun CDT Tokyo (`modules/aliyun-cdt.nix`, impermanence `tmpfs /`) |
+| `svr1`, `fra0`, `bud0` | Disabled | Commented out in `flake.nix`, dirs retained |
 
 Hostname → targetHost: `${name}.${infraDomain}` where `infraDomain = "rua.st"` (single source of truth in `flake.nix`).
 
@@ -20,15 +24,16 @@ flake.nix               # inputs, outputs, colmena, build-image packages
 flake.lock              # input registry — keep it committed
 .sops.yaml              # age key anchors + per-path creation_rules
 hosts/${name}/          # per-host NixOS configs
-  default.nix           # entry point: imports config + hardware + modules
+  default.nix           # entry point: imports config (+ hardware if needed) + modules
   configuration.nix     # host-specific NixOS settings
-  hardware-configuration.nix  # generated; do not hand-edit unless the disk layout changes
+  hardware-configuration.nix  # optional (generated if host-specific; omitted for aliyun-cdt hosts)
   secrets.yaml          # host-scoped sops-encrypted secrets
 modules/
   default.nix           # nixosModules registry — every shared module is exported here
   common.nix            # base config imported by every active host (packages, vnstat, etc.)
+  aliyun-cdt.nix        # shared baseline for Aliyun CDT ECS hosts (tyo3, tyo4, tyo5)
   gravity/              # gravity overlay network + SRv6 + IPsec (most complex module)
-  shadowsocks/, hysteria2/, telegraf/, cachix.nix, nix-maintenance.nix, config-revision.nix
+  shadowsocks/, hysteria2/, telegraf/, beszel/, traffic-cap/, cachix.nix, nix-maintenance.nix, config-revision.nix
   keywa-pin/            # LUKS key fetch from keywa + initrd SSH recovery (tyo2 only)
 ```
 
@@ -44,14 +49,12 @@ Colmena `keys."sops.key".keyCommand` prefers per-host age keys (`$HOME/.config/s
 
 ## Secrets — sops with per-host keys
 
-`.sops.yaml` declares age anchors (`*svr1`, `*tyo2`, `*nah0`, `*primary`) and creation_rules:
+`.sops.yaml` declares `*primary` plus per-host age anchors (`*svr1`, `*tyo2`, `*nah0`, `*nium0`, `*tyo3`, `*tyo4`, `*tyo5`, `*fra0`, `*nah1`) and `creation_rules`:
 
 | Path | Decryptable by |
 |---|---|
-| `hosts/svr1/.*` | primary + svr1 |
-| `hosts/tyo2/.*` | primary + tyo2 |
-| `hosts/nah0/.*` | primary + nah0 |
-| `modules/.*` | primary + all three host keys |
+| `hosts/<host>/.*` | `primary` + `<host>` |
+| `modules/.*` | `primary` + all host keys |
 
 Operational keys live at `~/.config/sops/age/${host}-key.txt`. Colmena's keyCommand falls back to `~/.config/sops/age/keys.txt` if a per-host key is missing.
 
@@ -70,7 +73,7 @@ Add new modules here so they're importable as `self.nixosModules.<name>` from a 
 
 ## tyo2-specific quirks
 
-tyo2 is the only host running **impermanence** and **keywa-pin**.
+tyo2 is the only host running **keywa-pin** (and btrfs `@tmp` rollback impermanence; `tyo3`/`tyo4`/`tyo5` use `tmpfs /` impermanence via `modules/aliyun-cdt.nix`).
 
 - **Initrd networking (keywa-pin).** `initrdAddress`/`initrdGateway`/`initrdInterface` configure `eth0` in initrd to fetch the LUKS key. After `pivot_root`, the kernel keeps this state. This is load-bearing for LUKS unlock — do not strip it.
 - **Impermanence.** Root is btrfs subvolume `@tmp` (rolled back every boot). Only `/persist` survives. Bind-mounted from `/persist`: `/var/lib/gravity`, `/var/lib/vnstat`, `/var/lib/nixos`, `/var/log/journal`. Plus files `/etc/machine-id`, `/var/lib/sops.key`, `/etc/ssh/ssh_host_{rsa,ed25519}_key`. `/persist` itself is `neededForBoot = true` (set manually in `hardware-configuration.nix`; disko doesn't expose it on btrfs subvolumes).
@@ -124,7 +127,7 @@ ssh root@<host> 'ip -6 route delete blackhole default table localsid; systemctl 
 
 ### Add a host
 
-1. Create `hosts/${name}/` with `default.nix`, `configuration.nix`, `hardware-configuration.nix`.
+1. Create `hosts/${name}/` with `default.nix`, `configuration.nix`, `secrets.yaml` (and `hardware-configuration.nix` if not inheriting a disk-bearing module like `aliyun-cdt`).
 2. Add `${name}` to the `hostNames` list in `flake.nix` (and `luksHosts` if using keywa LUKS).
 3. Add `&${name}` anchor + `creation_rules` block in `.sops.yaml`.
 4. Generate the per-host age key: `age-keygen -o ~/.config/sops/age/${name}-key.txt`.
