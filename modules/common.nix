@@ -34,8 +34,19 @@ in
     ];
 
     boot.kernelPackages = pkgs.linuxPackages_latest;
-    boot.kernelModules = [ "nf_conntrack" ];
-    boot.kernel.sysctl."net.netfilter.nf_conntrack_max" = 65536;
+    boot.kernelModules = [
+      "nf_conntrack"
+      "tcp_bbr"
+      "sch_fq"
+    ];
+    boot.kernel.sysctl = {
+      "net.netfilter.nf_conntrack_max" = 65536;
+      "net.core.default_qdisc" = lib.mkDefault "fq";
+      "net.ipv4.tcp_congestion_control" = lib.mkDefault "bbr";
+      "net.ipv4.tcp_fastopen" = lib.mkDefault 3;
+      "net.ipv4.tcp_mtu_probing" = lib.mkDefault 1;
+      "net.ipv4.tcp_slow_start_after_idle" = lib.mkDefault 0;
+    };
 
     services.vnstat.enable = true;
 

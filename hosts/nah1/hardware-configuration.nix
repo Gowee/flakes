@@ -13,13 +13,7 @@
     "virtio_scsi"
   ];
   boot.initrd.kernelModules = [ ];
-  boot.kernelModules = [ "tcp_bbr" ];
   boot.extraModulePackages = [ ];
-  boot.kernel.sysctl = {
-    "net.ipv4.tcp_fastopen" = 3;
-    "net.ipv4.tcp_congestion_control" = "bbr";
-    "net.core.default_qdisc" = "cake";
-  };
 
   # ── Disko: GPT + UEFI ESP + btrfs + tmpfs impermanence ──────────────────
   disko.devices = {
