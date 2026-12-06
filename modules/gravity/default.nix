@@ -444,102 +444,157 @@ in
       };
       services.bird.checkConfig = false;
     })
-    (mkIf cfg.divi.enable {
-      systemd.network.networks.nat64 = {
-        name = "nat64";
-        routes = [
-          {
-            Destination = "64:ff9b::/96";
-            Table = stateful;
-          }
-          { Destination = "10.201.0.0/16"; }
+    (mkIf cfg.divi.enable (
+      let
+        # 1380 = charon-kernel.mtu (1400) - 20B IPv4->IPv6 SIIT delta (TCP MSS stays clamped at 1200).
+        tunMtu = "1380";
+        tunNames = [
+          "nat64"
+          "divi"
         ];
-        networkConfig.LinkLocalAddressing = false;
-        linkConfig.RequiredForOnline = false;
-      };
-
-      systemd.network.networks.divi = {
-        name = "divi";
-        linkConfig = {
-          MTUBytes = "1400";
-        };
-        routes = [
-          {
-            Destination = cfg.divi.prefix;
-            Table = cfg.table;
-          }
-          { Destination = cfg.divi.dynamic-pool; }
-        ];
-        networkConfig.LinkLocalAddressing = false;
-        linkConfig.RequiredForOnline = false;
-      };
-
-      systemd.services.nat64 = {
-        serviceConfig = {
-          ExecStart = "${pkgs.tayga}/bin/tayga -d --config ${pkgs.writeText "tayga.conf" ''
-            tun-device nat64
-            ipv4-addr 10.201.0.1
-            ipv6-addr fc00::
-            prefix 64:ff9b::/96
-            dynamic-pool 10.201.0.0/16
-          ''}";
-        };
-        after = [ "network.target" ];
-        wantedBy = [ "multi-user.target" ];
-      };
-
-      systemd.services.divi = {
-        serviceConfig = {
-          ExecStart = "${pkgs.tayga}/bin/tayga -d --config ${pkgs.writeText "tayga.conf" ''
-            tun-device divi
-            ipv4-addr 10.200.0.1
-            prefix ${cfg.divi.prefix}
-            dynamic-pool ${cfg.divi.dynamic-pool}
-          ''}";
-        };
-        after = [ "network.target" ];
-        wantedBy = [ "multi-user.target" ];
-      };
-
-      networking.nftables = {
-        enable = true;
-        tables = {
-          filter4 = {
-            name = "filter";
-            family = "inet";
-            content = ''
-              chain forward {
-                type filter hook forward priority 0;
-                tcp flags syn tcp option maxseg size set 1200
-              }
-            '';
-          };
-          filter6 = {
-            name = "filter";
-            family = "ip6";
-            content = ''
-              chain postrouting {
-                type nat hook postrouting priority 100;
-                iifname "stateful" oifname "${cfg.divi.oif}" masquerade
-              }
-              chain forward {
-                type filter hook forward priority 0;
-                oifname "divi" ip6 saddr != { ${lib.concatStringsSep ", " cfg.divi.allow} } reject
-              }
-            '';
-          };
-          nat = {
-            family = "ip";
-            content = ''
-              chain postrouting {
-                type nat hook postrouting priority 100;
-                oifname "${cfg.divi.oif}" masquerade
-              }
-            '';
+        mkTaygaService = name: {
+          overrideStrategy = "asDropin";
+          after = [ "sys-subsystem-net-devices-${name}.device" ];
+          bindsTo = [ "sys-subsystem-net-devices-${name}.device" ];
+          wantedBy = [ "multi-user.target" ];
+          restartTriggers = [ config.environment.etc."tayga/${name}.conf".source ];
+          serviceConfig = {
+            User = config.users.users.${name}.name;
+            Restart = "on-failure";
+            RestartSec = 5;
+            # Clear upstream StateDirectory=tayga so distinct users don't fight over /var/lib/tayga.
+            StateDirectory = [
+              ""
+              "tayga/%i"
+            ];
           };
         };
-      };
-    })
+      in
+      {
+        users.users = lib.genAttrs tunNames (name: {
+          isSystemUser = true;
+          group = config.users.groups.${name}.name;
+        });
+        users.groups = lib.genAttrs tunNames (_: { });
+
+        systemd.network.netdevs = lib.genAttrs tunNames (name: {
+          netdevConfig = {
+            Name = name;
+            Kind = "tun";
+          };
+          tunConfig = {
+            User = config.users.users.${name}.name;
+            # tayga 0.9.6 opens TUN without IFF_NO_PI and expects struct tun_pi.
+            PacketInfo = true;
+          };
+        });
+
+        systemd.network.links = lib.listToAttrs (
+          map
+            (name: {
+              name = "10-${name}";
+              value = {
+                matchConfig.OriginalName = name;
+                linkConfig.TransmitQueueLength = 2048;
+              };
+            })
+            tunNames
+        );
+
+        systemd.network.networks.nat64 = {
+          name = "nat64";
+          routes = [
+            {
+              Destination = "64:ff9b::/96";
+              Table = stateful;
+            }
+            { Destination = "10.201.0.0/16"; }
+          ];
+          networkConfig.LinkLocalAddressing = false;
+          linkConfig = {
+            RequiredForOnline = false;
+            MTUBytes = tunMtu;
+          };
+        };
+
+        systemd.network.networks.divi = {
+          name = "divi";
+          linkConfig = {
+            MTUBytes = tunMtu;
+            RequiredForOnline = false;
+          };
+          routes = [
+            {
+              Destination = cfg.divi.prefix;
+              Table = cfg.table;
+            }
+            { Destination = cfg.divi.dynamic-pool; }
+          ];
+          networkConfig.LinkLocalAddressing = false;
+        };
+
+        systemd.packages = [ pkgs.tayga ];
+
+        systemd.services = {
+          "tayga@nat64" = mkTaygaService "nat64";
+          "tayga@divi" = mkTaygaService "divi";
+        };
+
+        environment.etc."tayga/nat64.conf".text = ''
+          tun-device nat64
+          ipv4-addr 10.201.0.1
+          ipv6-addr fc00::
+          prefix 64:ff9b::/96
+          dynamic-pool 10.201.0.0/16
+        '';
+
+        environment.etc."tayga/divi.conf".text = ''
+          tun-device divi
+          ipv4-addr 10.200.0.1
+          prefix ${cfg.divi.prefix}
+          dynamic-pool ${cfg.divi.dynamic-pool}
+        '';
+
+        networking.nftables = {
+          enable = true;
+          tables = {
+            filter4 = {
+              name = "filter";
+              family = "inet";
+              content = ''
+                chain forward {
+                  type filter hook forward priority 0;
+                  tcp flags syn tcp option maxseg size set 1200
+                }
+              '';
+            };
+            filter6 = {
+              name = "filter";
+              family = "ip6";
+              content = ''
+                chain postrouting {
+                  type nat hook postrouting priority 100;
+                  iifname "stateful" oifname "${cfg.divi.oif}" masquerade
+                }
+                chain forward {
+                  type filter hook forward priority 0;
+                  oifname "divi" ip6 saddr != { ${lib.concatStringsSep ", " cfg.divi.allow} } reject
+                }
+              '';
+            };
+            nat = {
+              family = "ip";
+              content = ''
+                chain postrouting {
+                  type nat hook postrouting priority 100;
+                  oifname "${cfg.divi.oif}" masquerade
+                }
+              '';
+            };
+          };
+        };
+      }
+    ))
     (mkIf cfg.reload.enable {
       sops.secrets.gravity_registry.sopsFile = ./secrets.yaml;
       systemd.tmpfiles.rules = [ "d /var/lib/gravity 0755 root root - -" ];

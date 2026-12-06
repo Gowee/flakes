@@ -46,6 +46,9 @@ in
       "net.ipv4.tcp_fastopen" = lib.mkDefault 3;
       "net.ipv4.tcp_mtu_probing" = lib.mkDefault 1;
       "net.ipv4.tcp_slow_start_after_idle" = lib.mkDefault 0;
+      # https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes
+      "net.core.rmem_max" = lib.mkDefault 7500000;
+      "net.core.wmem_max" = lib.mkDefault 7500000;
     };
 
     services.vnstat.enable = true;
