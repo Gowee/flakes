@@ -32,8 +32,11 @@
   # ── Bootloader — GRUB on BIOS (GPT + EF02) ────────────────────────────
   boot.loader.grub.enable = true;
   boot.loader.grub.configurationLimit = lib.mkForce 1;
+  boot.loader.grub.splashImage = null;
 
   # ── Kernel & zram swap ────────────────────────────────────────────────
+  # Virtio-only Aliyun ECS stage-1; add nvme/atkbd if instance hardware changes.
+  boot.initrd.includeDefaultModules = false;
   boot.initrd.availableKernelModules = [
     "virtio_pci"
     "virtio_net"
@@ -128,6 +131,8 @@
 
   # ── Minimal footprint & remote-build tuning ───────────────────────────
   modules.common.minimal = lib.mkDefault true;
+  fonts.fontconfig.enable = false; # SSH UTF-8 uses glibc locales, not fontconfig
+  systemd.oomd.enable = false; # rely on kernel OOM + zram on 0.5 GiB VM
   environment.systemPackages = with pkgs; [
     amp
   ];
