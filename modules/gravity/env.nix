@@ -4,6 +4,7 @@ let
   stateful = config.systemd.network.netdevs.stateful.vrfConfig.Table;
   # Mirrors the upstream `stateles` netdev name in modules/gravity/default.nix (8-char IFNAMSIZ-safe).
   stateles = config.systemd.network.netdevs.stateles.vrfConfig.Table;
+  ownOrgs = lib.unique (lib.optional cfg.ipsec.enable cfg.ipsec.organization ++ (cfg.ownOrgs or [ ]));
 in
 ''
   export GRAVITY_HOST=${lib.escapeShellArg config.networking.hostName}
@@ -14,6 +15,7 @@ in
   export GRAVITY_IPSEC_ENABLED=${if cfg.ipsec.enable then "1" else "0"}
   export GRAVITY_ORG=${lib.escapeShellArg (if cfg.ipsec.enable then cfg.ipsec.organization else "")}
   export GRAVITY_CN=${lib.escapeShellArg (if cfg.ipsec.enable then cfg.ipsec.commonName else config.networking.hostName)}
+  export GRAVITY_OWN_ORGS=${lib.escapeShellArg (lib.concatStringsSep " " ownOrgs)}
   export GRAVITY_BIRD_ENABLED=${if cfg.bird.enable then "1" else "0"}
   export GRAVITY_BIRD_EXIT=${if (cfg.bird.enable && cfg.bird.exit.enable) then "1" else "0"}
   export GRAVITY_BIRD_PREFIX=${lib.escapeShellArg (if cfg.bird.enable then cfg.bird.prefix else "")}

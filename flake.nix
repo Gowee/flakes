@@ -128,6 +128,12 @@
             (name: self.colmenaHive.nodes.${name}.config.services.gravity.enable or false)
             hostNames;
 
+          gravityOwnOrgs = nixpkgs.lib.unique (builtins.concatLists (map
+            (name:
+              let g = self.colmenaHive.nodes.${name}.config.services.gravity;
+              in nixpkgs.lib.optional g.ipsec.enable g.ipsec.organization ++ (g.ownOrgs or [ ]))
+            gravityHosts));
+
           gravityAssets = pkgs.linkFarm "gravity-fleet-assets" (
             [
               {
@@ -155,6 +161,7 @@
             ];
             text = ''
               export GRAVITY_FLEET_HOSTS=${nixpkgs.lib.escapeShellArg (builtins.concatStringsSep " " gravityHosts)}
+              export GRAVITY_OWN_ORGS=${nixpkgs.lib.escapeShellArg (builtins.concatStringsSep " " gravityOwnOrgs)}
               export GRAVITY_INFRA_DOMAIN=${nixpkgs.lib.escapeShellArg infraDomain}
               export GRAVITY_FLEET_ASSETS=${gravityAssets}
 

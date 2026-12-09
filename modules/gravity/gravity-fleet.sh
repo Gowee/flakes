@@ -5,6 +5,7 @@
 export LC_ALL=C
 
 FLEET_HOSTS="${GRAVITY_FLEET_HOSTS:-}"
+OWN_ORGS="${GRAVITY_OWN_ORGS:-gowee gowee-isolated}"
 INFRA_DOMAIN="${GRAVITY_INFRA_DOMAIN:-rua.st}"
 FLEET_ASSETS="${GRAVITY_FLEET_ASSETS:-}"
 
@@ -323,7 +324,7 @@ fi
 
 # Render fleet summary table
 printf '%sGravity Fleet Status (%d hosts)%s\n' "$C_BOLD" "${#HOSTS[@]}" "$C_RESET"
-printf '%s%-8s %-15s %-6s %-8s %-12s %-6s %-28s %s%s\n' \
+printf '%s%-8s %-15s %-6s %-8s %-12s %-6s %-31s %s%s\n' \
   "$C_BOLD" "HOST" "ORG" "UNITS" "GN UP" "IPSEC(E/C)" "BABEL" "EXIT" "DIAG" "$C_RESET"
 
 alerts_buf=""
@@ -361,7 +362,7 @@ for h in "${HOSTS[@]}"; do
     elif (( r_warn > 0 )); then
       diag_col="${C_YELLOW}WARN(${r_warn}W)${C_RESET}"
     fi
-    printf '%-8s %-15.15s %-6s %-8s %-12s %-6s %-28.28s %s\n' \
+    printf '%-8s %-15.15s %-6s %-8s %-12s %-6s %-31.31s %s\n' \
       "$r_host" "$r_org" "$r_units" "$r_gn" "$r_ipsec" "$r_babel" "$r_exit" "$diag_col"
 
     host_alerts=$(jq -r --arg h "$h" '.diag.checks[] | select(.level == "WARN" or .level == "FAIL") | "\($h)\t\(.level)\t\(.name)\t\(.detail)"' "$out_file")
@@ -369,21 +370,39 @@ for h in "${HOSTS[@]}"; do
   else
     err_msg=$(head -n 1 "$TMP_DIR/${h}.err" 2>/dev/null || echo "unreachable")
     (( rc == 127 )) && err_msg="not deployed"
-    printf '%s%-8s %-15s %-6s %-8s %-12s %-6s %-28.28s%s %s\n' \
+    printf '%s%-8s %-15s %-6s %-8s %-12s %-6s %-31.31s%s %s\n' \
       "$C_DIM" "$h" "-" "-" "-" "-" "-" "$err_msg" "$C_RESET" "${C_RED}ERR(${rc})${C_RESET}"
   fi
 done
 
-# Fleet mesh matrix across queried nodes
-if (( OPT_NO_MESH == 0 && ${#valid_json_files[@]} >= 2 )); then
+# Fleet mesh matrix across queried nodes and seen own-org peers
+if (( OPT_NO_MESH == 0 && ${#valid_json_files[@]} >= 1 )); then
   echo
   printf '%sFleet Mesh Matrix (best link: cost/rtt):%s\n' "$C_BOLD" "$C_RESET"
-  matrix_tsv=$(jq -rs --arg hosts "${HOSTS[*]}" '
-    ($hosts | split(" ")) as $all |
+  matrix_tsv=$(jq -rs --arg hosts "${HOSTS[*]}" --arg own_orgs "$OWN_ORGS" '
+    ($hosts | split(" ") | map(select(length > 0))) as $all |
+    ($own_orgs | split(" ") | map(select(length > 0))) as $own |
     (map({(.host): .}) | add) as $by_host |
+    ($all | map(select($by_host[.] != null))) as $queried |
+    (
+      [
+        .[] | .peers[]? |
+        select(.cn != "-" and .cn != "(any)" and (.org as $o | $own | index($o))) |
+        .cn
+      ] | unique | map(select(. as $c | $queried | index($c) | not)) | sort
+    ) as $extra_org |
+    ($queried + $extra_org) as $cols |
     [
       .[] | .host as $src |
-      .peers[]? | select(.cn != "-" and (.cn as $c | $all | index($c))) |
+      .peers[]? |
+      select(
+        .cn != "-" and .cn != "(any)" and
+        (
+          (.org as $o | $own | index($o)) or
+          (.cn as $c | $queried | index($c))
+        ) and
+        (.cn as $c | $cols | index($c))
+      ) |
       {
         src: $src,
         dst: .cn,
@@ -400,14 +419,13 @@ if (( OPT_NO_MESH == 0 && ${#valid_json_files[@]} >= 2 )); then
       }
     ] | sort_by(.cost) |
     reduce .[] as $e ({}; if .["\($e.src)|\($e.dst)"] == null then .["\($e.src)|\($e.dst)"] = $e.label else . end) as $best |
-    ($all | map(select($by_host[.] != null))) as $queried |
     (
-      ["FROM->TO"] + $all | @tsv
+      ["FROM->TO"] + $cols | @tsv
     ),
     (
       $queried[] as $s |
       [$s] + [
-        $all[] as $d |
+        $cols[] as $d |
         if $s == $d then "-"
         else ($best["\($s)|\($d)"] // "miss")
         end
