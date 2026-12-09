@@ -7,6 +7,7 @@ keys:
   - &tyo3 age1en8fcu353gtyutj22x2kuyy7xt9a90rrqhnp60c06sdpgcp4tgxsm8347d
   - &tyo4 age18y4sc6rfdm4je0eg27qk6kheax9f2p3ef5h6n8fhkcshqc6j2ffsvh6tee
   - &tyo5 age1rfg2tfg0209cu3ux8zt3mttsczae6zhhaqyuu3hxxpph8kqxqfjqmjq9hg
+  - &tyo6 age1azr0sk4vlusyul7c9cd3ds4sgw3e66pyhua56wac9l27gkc3avcswvejes
   - &fra0 age1yc4x9hn4f86lagcgvqu5h4aavm50w7sdfmhsv3nk7t5te9zwjczswd2y47
   - &nah1 age1qxwfhlv7uuwx9mnf7ye3lly4tgk7qy5m3dml3xs0lxnfe0c2u3nqap2sev
 
@@ -47,6 +48,7 @@ creation_rules:
       - *tyo3
       - *tyo4
       - *tyo5
+      - *tyo6
       - *fra0
       - *nah1
   - path_regex: hosts/nium0/.*
@@ -74,6 +76,11 @@ creation_rules:
     - age:
       - *primary
       - *tyo5
+  - path_regex: hosts/tyo6/.*
+    key_groups:
+    - age:
+      - *primary
+      - *tyo6
   - path_regex: hosts/nah1/.*
     key_groups:
     - age:
