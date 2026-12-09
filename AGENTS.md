@@ -251,11 +251,12 @@ If `mtr` shows normal RTT to the exit host's Gravity hop (`<100 ms`) then jumps 
 
 ### Gravity status & diagnostics CLI (`gravity`)
 
-Both a per-host `gravity` command (`modules/gravity/gravity.sh`) and a workstation fleet wrapper (`nix run .#gravity` via `modules/gravity/gravity-fleet.sh`) are available:
+Both a per-host `gravity` command (`modules/gravity/gravity.sh`) and a workstation fleet wrapper (`nix run .#gravity` via `modules/gravity/gravity-fleet.sh`, sharing Nix metadata via `modules/gravity/env.nix`) are available:
 
-- Fleet-wide status + pairwise mesh matrix: `nix run .#gravity` (accepts `--hosts a,b`, `--jump <bastion>`, `--fallback`, `--no-mesh`, `--json`).
+- Fleet-wide status + mesh matrix: `nix run .#gravity` (accepts `--hosts a,b`, `--jump <bastion>`, `--fallback`, `--no-mesh`, `--json`). Rows are queried hosts (`FROM`); columns (`TO`) cover queried hosts plus all seen peers in `services.gravity.ownOrgs` (including non-flake nodes).
 - Fleet-wide diagnostics: `nix run .#gravity -- diag` (exits non-zero if any host has `FAIL` or is unreachable).
 - Single-host passthrough: `nix run .#gravity -- <host> [status|diag [--active]|peers [--missing|--org <name>]|routes [--all]|blackhole|watch]`.
+- Org scoping: `tunnel-health` warnings and `gravity status` peer summaries are scoped to local interface/SA faults and `services.gravity.ownOrgs` (default `gowee`, `gowee-isolated`, merged with `ipsec.organization`) so third-party peers don't cause alert fatigue; external degraded counts appear as an info suffix on `PASS` and remain inspectable via `gravity peers --missing`.
 - On-host CLI requires `root` for `swanctl`, `birdc`, `nft`, and VRF `ping` probes (`diag` returns non-zero only on `FAIL`). `--fallback` streams local flake-eval `env.nix` metadata + `gravity.sh`, so it reflects the local flake rather than deployed host state if a host has drifted.
 
 ### Force-push safety
