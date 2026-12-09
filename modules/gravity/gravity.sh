@@ -24,6 +24,10 @@ BLACKHOLE_TIMER="${GRAVITY_BLACKHOLE_TIMER:-0}"
 TRAFFIC_CAP_ENABLED="${GRAVITY_TRAFFIC_CAP_ENABLED:-0}"
 BLACKHOLE_SCRIPT="${GRAVITY_BLACKHOLE_SCRIPT:-}"
 BACKBONE_PREFIX="${GRAVITY_BACKBONE_PREFIX:-2a0c:b641:69c::/48}"
+OWN_ORGS="${GRAVITY_OWN_ORGS:-gowee gowee-isolated}"
+if [[ -n "$ORG" ]] && [[ " $OWN_ORGS " != *" $ORG "* ]]; then
+  OWN_ORGS="${OWN_ORGS:+${OWN_ORGS} }${ORG}"
+fi
 REGISTRY_FILE="${GRAVITY_REGISTRY_FILE:-/var/lib/gravity/registry.json}"
 KERNEL_VERSION="$(uname -r)"
 IS_ROOT=0
@@ -199,6 +203,11 @@ fmt_age() {
 version_ge() {
   local a="$1" b="$2"
   [[ "$(printf '%s\n%s\n' "$b" "$a" | sort -V | head -n 1)" == "$b" ]]
+}
+
+is_own_org() {
+  local o="$1"
+  [[ -n "$o" && " $OWN_ORGS " == *" $o "* ]]
 }
 
 # Global state populated by collect_all()
@@ -921,7 +930,7 @@ run_passive_diag() {
   fi
 
   # 9. SADR / divi return-path fibmatch leak check
-  local probe_src="" probe_dst=""
+  local probe_src="" probe_dst="" bb_stem="${BACKBONE_PREFIX%%::/*}:" bb_probe="${BACKBONE_PREFIX%%::/*}::1"
   if [[ "$DIVI_ENABLED" == "1" && -n "$DIVI_PREFIX" ]]; then
     probe_src="${DIVI_PREFIX%%::/*}::1"
   elif [[ -n "$ADDRESSES" ]]; then
@@ -929,8 +938,8 @@ run_passive_diag() {
     probe_src="${probe_src%%/*}"
   fi
   if [[ -n "$BABEL_ROUTES_TSV" ]]; then
-    probe_dst=$(awk -F'\t' -v self="${BIRD_PREFIX:-NONE}" '
-      $5 == "*" && $1 ~ /^2a0c:b641:69c:.*::\/60 from / {
+    probe_dst=$(awk -F'\t' -v self="${BIRD_PREFIX:-NONE}" -v stem="$bb_stem" '
+      $5 == "*" && index($1, stem) == 1 && $1 ~ /::\/60 from / {
         split($1, a, " ")
         if (a[1] != self) {
           sub(/::\/60$/, "::1", a[1])
@@ -940,7 +949,7 @@ run_passive_diag() {
       }
     ' <<<"$BABEL_ROUTES_TSV")
   fi
-  [[ -z "$probe_dst" ]] && probe_dst="2a0c:b641:69c::1"
+  [[ -z "$probe_dst" ]] && probe_dst="$bb_probe"
 
   if [[ -n "$probe_src" ]]; then
     local fm_out fm_dev
@@ -1026,41 +1035,56 @@ run_passive_diag() {
       fi
     fi
 
-    # Cross-check gn* links <-> SA <-> Babel (gated on enabled components & root)
+    # Cross-check gn* links <-> SA <-> Babel (scoped to local faults + own-org peers to avoid third-party alert fatigue)
     if (( IS_ROOT == 1 )) && [[ -n "$JOINED_PEERS_TSV" ]] && [[ "$IPSEC_ENABLED" == "1" || "$BIRD_ENABLED" == "1" ]]; then
       local link_issues
-      link_issues=$(awk -F'\t' -v ipsec="$IPSEC_ENABLED" -v bird="$BIRD_ENABLED" '
+      link_issues=$(awk -F'\t' -v ipsec="$IPSEC_ENABLED" -v bird="$BIRD_ENABLED" -v own_orgs="$OWN_ORGS" '
+        BEGIN {
+          n = split(own_orgs, arr, /[[:space:]]+/)
+          for (i = 1; i <= n; i++) if (arr[i] != "") own[arr[i]] = 1
+        }
         {
+          is_own = ($1 in own)
+          has_sa = (ipsec != "1" || $6 != "-")
           if ($4 != "UP") down++
-          if (ipsec == "1") {
-            if ($6 == "-") no_sa++
-            if ($6 == "ESTABLISHED" && $7 == "INSTALLED" && ($14 + 0) == 0 && ($15 + 0) > 0) zero_rx++
-          }
-          if (bird == "1") {
-            if ($8 == "-") no_babel++
-            else {
-              if (($8 + 0) >= 65535) unreach++
-              if (($10 + 0) < 12) lossy++
+          if (ipsec == "1" && $6 == "-") no_sa++
+
+          if (is_own) {
+            if (ipsec == "1" && $6 == "ESTABLISHED" && $7 == "INSTALLED" && ($14 + 0) == 0 && ($15 + 0) > 0) own_zrx++
+            if (bird == "1" && has_sa) {
+              if ($8 == "-") own_nobabel++
+              else {
+                if (($8 + 0) >= 65535) own_unreach++
+                if (($10 + 0) < 12) own_lossy++
+              }
             }
+          } else {
+            ext_bad = 0
+            if (ipsec == "1" && $6 == "ESTABLISHED" && $7 == "INSTALLED" && ($14 + 0) == 0 && ($15 + 0) > 0) ext_bad = 1
+            if (bird == "1" && has_sa) {
+              if ($8 == "-" || ($8 + 0) >= 65535 || ($10 + 0) < 12) ext_bad = 1
+            }
+            if (ext_bad) ext_deg++
           }
         }
         END {
-          printf "%d\t%d\t%d\t%d\t%d\t%d\n", down+0, no_sa+0, zero_rx+0, no_babel+0, unreach+0, lossy+0
+          printf "%d\t%d\t%d\t%d\t%d\t%d\t%d\n", down+0, no_sa+0, own_zrx+0, own_nobabel+0, own_unreach+0, own_lossy+0, ext_deg+0
         }
       ' <<<"$JOINED_PEERS_TSV")
-      local n_down n_nosa n_zrx n_nobabel n_unreach n_lossy
-      IFS=$'\t' read -r n_down n_nosa n_zrx n_nobabel n_unreach n_lossy <<<"$link_issues"
-      local anom=""
+      local n_down n_nosa n_zrx n_nobabel n_unreach n_lossy n_ext_deg
+      IFS=$'\t' read -r n_down n_nosa n_zrx n_nobabel n_unreach n_lossy n_ext_deg <<<"$link_issues"
+      local anom="" ext_note=""
       (( n_down > 0 )) && anom+="${anom:+, }${n_down} link(s) DOWN"
       (( n_nosa > 0 )) && anom+="${anom:+, }${n_nosa} gn* missing SA"
-      (( n_zrx > 0 )) && anom+="${anom:+, }${n_zrx} tunnel(s) 0-RX"
-      (( n_nobabel > 0 )) && anom+="${anom:+, }${n_nobabel} link(s) missing Babel nbr"
-      (( n_unreach > 0 )) && anom+="${anom:+, }${n_unreach} Babel cost>=65535"
-      (( n_lossy > 0 )) && anom+="${anom:+, }${n_lossy} lossy (hellos<12)"
+      (( n_zrx > 0 )) && anom+="${anom:+, }${n_zrx} own tunnel(s) 0-RX"
+      (( n_nobabel > 0 )) && anom+="${anom:+, }${n_nobabel} own link(s) missing Babel nbr"
+      (( n_unreach > 0 )) && anom+="${anom:+, }${n_unreach} own Babel cost>=65535"
+      (( n_lossy > 0 )) && anom+="${anom:+, }${n_lossy} own lossy (hellos<12)"
+      (( n_ext_deg > 0 )) && ext_note="; ${n_ext_deg} ext peer(s) degraded"
       if [[ -n "$anom" ]]; then
-        add_diag "WARN" "tunnel-health" "$anom (inspect with: gravity peers --missing)"
+        add_diag "WARN" "tunnel-health" "${anom}${ext_note} (inspect with: gravity peers --missing)"
       else
-        add_diag "PASS" "tunnel-health" "all ${GN_TOTAL} gn* links healthy"
+        add_diag "PASS" "tunnel-health" "own-org healthy (${GN_TOTAL} gn* links${ext_note})"
       fi
     fi
   fi
@@ -1098,7 +1122,7 @@ print_peer_table() {
   printf '%s%-15s %-15s %-12s %-4s %-12s %-6s %-6s %-8s %-15s %-6s%s\n' \
     "$C_BOLD" "ORG" "PEER" "IFACE" "FAM" "SA" "COST" "HELLO" "RTT" "RX / TX" "ROUTES" "$C_RESET"
 
-  local shown=0 omitted=0
+  local shown=0 omitted=0 omitted_bad=0
   local org cn ifc up fam ike cst cost _nrt hel rtt rxb txb rxp txp brc _rip _est
   while IFS=$'\t' read -r org cn ifc up fam ike cst cost _nrt hel rtt rxb txb rxp txp brc _rip _est; do
     [[ -z "$ifc" ]] && continue
@@ -1120,8 +1144,9 @@ print_peer_table() {
         [[ "$org" != "$target_org" ]] && continue
         ;;
       summary)
-        if [[ "$org" != "$ORG" && "$org" != "gowee" && "$org" != "gowee-isolated" ]] && (( is_bad == 0 )); then
+        if ! is_own_org "$org" && [[ "$up" == "UP" && "$ike" != "-" ]]; then
           omitted=$((omitted + 1))
+          (( is_bad == 1 )) && omitted_bad=$((omitted_bad + 1))
           continue
         fi
         ;;
@@ -1164,7 +1189,11 @@ print_peer_table() {
     printf '  %s(no matching tunnels)%s\n' "$C_DIM" "$C_RESET"
   fi
   if (( omitted > 0 )); then
-    printf '  %s... and %d other peer link(s) (use: gravity peers or gravity --all)%s\n' "$C_DIM" "$omitted" "$C_RESET"
+    if (( omitted_bad > 0 )); then
+      printf '  %s... and %d external peer link(s) (%d degraded; inspect: gravity peers --missing)%s\n' "$C_DIM" "$omitted" "$omitted_bad" "$C_RESET"
+    else
+      printf '  %s... and %d external peer link(s) (use: gravity peers or gravity --all)%s\n' "$C_DIM" "$omitted" "$C_RESET"
+    fi
   fi
 
   if (( show_conn == 1 && SA_CONN_TOTAL > 0 )); then
@@ -1234,9 +1263,9 @@ run_active_probes() {
   fi
 
   if [[ "$BIRD_ENABLED" == "1" && -n "$BABEL_ROUTES_TSV" ]]; then
-    local targets
-    targets=$(awk -F'\t' -v self="${BIRD_PREFIX:-NONE}" '
-      $5 == "*" && $1 ~ /^2a0c:b641:69c:f[0-9a-f]{3}::\/60 from ::\/0$/ {
+    local targets bb_stem="${BACKBONE_PREFIX%%::/*}:"
+    targets=$(awk -F'\t' -v self="${BIRD_PREFIX:-NONE}" -v stem="$bb_stem" '
+      $5 == "*" && index($1, stem) == 1 && $1 ~ /::\/60 from ::\/0$/ {
         split($1, a, " ")
         if (a[1] != self) {
           sub(/::\/60$/, "::1", a[1])

@@ -148,6 +148,11 @@ in
         description = "prefix for srv6 actions";
       };
     };
+    ownOrgs = mkOption {
+      type = types.listOf types.str;
+      default = [ "gowee" "gowee-isolated" ];
+      description = "organizations treated as own-fleet for status summaries, mesh matrix, and tunnel-health alerts";
+    };
   };
 
   config = mkIf cfg.enable (mkMerge [
