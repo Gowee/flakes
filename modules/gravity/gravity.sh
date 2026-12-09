@@ -1,0 +1,1493 @@
+# Gravity overlay network status and diagnostics utility.
+# Invoked via Nix-generated wrapper in modules/gravity/default.nix which sets GRAVITY_* env vars.
+
+export LC_ALL=C
+
+HOST="${GRAVITY_HOST:-$(uname -n)}"
+TABLE="${GRAVITY_TABLE:-200}"
+STATEFUL_TABLE="${GRAVITY_STATEFUL_TABLE:-201}"
+STATELES_TABLE="${GRAVITY_STATELES_TABLE:-202}"
+ADDRESSES="${GRAVITY_ADDRESSES:-}"
+IPSEC_ENABLED="${GRAVITY_IPSEC_ENABLED:-0}"
+ORG="${GRAVITY_ORG:-}"
+CN="${GRAVITY_CN:-$HOST}"
+BIRD_ENABLED="${GRAVITY_BIRD_ENABLED:-0}"
+BIRD_EXIT="${GRAVITY_BIRD_EXIT:-0}"
+BIRD_PREFIX="${GRAVITY_BIRD_PREFIX:-}"
+SRV6_ENABLED="${GRAVITY_SRV6_ENABLED:-0}"
+SRV6_PREFIX="${GRAVITY_SRV6_PREFIX:-}"
+DIVI_ENABLED="${GRAVITY_DIVI_ENABLED:-0}"
+DIVI_PREFIX="${GRAVITY_DIVI_PREFIX:-}"
+RELOAD_ENABLED="${GRAVITY_RELOAD_ENABLED:-0}"
+RANET_ENABLED="${GRAVITY_RANET_ENABLED:-0}"
+BLACKHOLE_TIMER="${GRAVITY_BLACKHOLE_TIMER:-0}"
+TRAFFIC_CAP_ENABLED="${GRAVITY_TRAFFIC_CAP_ENABLED:-0}"
+BLACKHOLE_SCRIPT="${GRAVITY_BLACKHOLE_SCRIPT:-}"
+BACKBONE_PREFIX="${GRAVITY_BACKBONE_PREFIX:-2a0c:b641:69c::/48}"
+REGISTRY_FILE="${GRAVITY_REGISTRY_FILE:-/var/lib/gravity/registry.json}"
+KERNEL_VERSION="$(uname -r)"
+IS_ROOT=0
+(( EUID == 0 )) && IS_ROOT=1
+
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+CMD=""
+OPT_ALL=0
+OPT_ORG=""
+OPT_CONNECTING=0
+OPT_MISSING=0
+OPT_ACTIVE=0
+OPT_ALL_LINKS=0
+OPT_JSON=0
+OPT_NO_COLOR=0
+OPT_WATCH_INTERVAL=5
+OPT_ROUTE_PREFIX=""
+
+usage() {
+  cat <<'EOF'
+Usage: gravity [command] [options]
+
+Commands:
+  status              Show overlay status summary and health (default)
+  diag                Run Gravity configuration and runtime diagnostics
+  peers               Show IPsec SAs and Babel neighbors
+  routes              Show Babel routing table (enriched with peer CN)
+  blackhole           Run Babel transit blackhole probe (check-blackhole.sh)
+  watch [seconds]     Continuously refresh status (default: 5s)
+
+Options:
+  --all               Show all peers/routes instead of filtered summary
+  --org <name>        Filter peers by organization (with 'peers')
+  --connecting        Include CONNECTING SAs (with 'peers')
+  --missing           Show only gn* links missing Babel/SA or 0-RX (with 'peers')
+  --active            Run active transit & fleet ping probes (with 'diag')
+  --all-links         Test every link per peer (with 'blackhole' or 'diag --active')
+  --prefix <substr>   Filter routes by prefix substring (with 'routes')
+  --json              Output JSON (with 'status' or 'diag')
+  --no-color          Disable ANSI colors
+  -h, --help          Show this help
+EOF
+}
+
+while (( $# > 0 )); do
+  case "$1" in
+    --all)
+      OPT_ALL=1
+      shift
+      ;;
+    --org)
+      if (( $# < 2 )); then
+        echo "Missing argument for --org" >&2
+        exit 2
+      fi
+      OPT_ORG="$2"
+      shift 2
+      ;;
+    --connecting)
+      OPT_CONNECTING=1
+      shift
+      ;;
+    --missing)
+      OPT_MISSING=1
+      shift
+      ;;
+    --active)
+      OPT_ACTIVE=1
+      shift
+      ;;
+    --all-links)
+      OPT_ALL_LINKS=1
+      shift
+      ;;
+    --prefix)
+      if (( $# < 2 )); then
+        echo "Missing argument for --prefix" >&2
+        exit 2
+      fi
+      OPT_ROUTE_PREFIX="$2"
+      shift 2
+      ;;
+    --json)
+      OPT_JSON=1
+      shift
+      ;;
+    --no-color)
+      OPT_NO_COLOR=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -*)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if [[ -z "$CMD" ]]; then
+        case "$1" in
+          status|diag|check|peers|routes|blackhole|watch)
+            CMD="$1"
+            [[ "$CMD" == "check" ]] && CMD="diag"
+            ;;
+          *)
+            echo "Unknown command: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+        esac
+      elif [[ "$CMD" == "watch" ]]; then
+        OPT_WATCH_INTERVAL="$1"
+      else
+        echo "Unexpected argument: $1" >&2
+        usage >&2
+        exit 2
+      fi
+      shift
+      ;;
+  esac
+done
+
+[[ -z "$CMD" ]] && CMD="status"
+
+if [[ "$CMD" == "watch" ]]; then
+  if [[ ! "$OPT_WATCH_INTERVAL" =~ ^[0-9]+([.][0-9]+)?$ ]] || awk -v i="$OPT_WATCH_INTERVAL" 'BEGIN { exit !(i <= 0) }'; then
+    echo "Invalid watch interval: $OPT_WATCH_INTERVAL" >&2
+    exit 2
+  fi
+fi
+
+# Colors
+C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW=""
+init_colors() {
+  if (( OPT_NO_COLOR == 0 && OPT_JSON == 0 )) && [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    C_RESET=$'\033[0m'
+    C_BOLD=$'\033[1m'
+    C_DIM=$'\033[2m'
+    C_RED=$'\033[31m'
+    C_GREEN=$'\033[32m'
+    C_YELLOW=$'\033[33m'
+  fi
+}
+
+fmt_bytes() {
+  local b="${1:-0}"
+  awk -v b="$b" 'BEGIN {
+    if (b >= 1099511627776) printf "%.1fT", b / 1099511627776
+    else if (b >= 1073741824) printf "%.1fG", b / 1073741824
+    else if (b >= 1048576) printf "%.1fM", b / 1048576
+    else if (b >= 1024) printf "%.1fK", b / 1024
+    else printf "%dB", b
+  }'
+}
+
+fmt_age() {
+  local s="${1:-0}"
+  if (( s < 60 )); then
+    printf '%ds' "$s"
+  elif (( s < 3600 )); then
+    printf '%dm' "$((s / 60))"
+  elif (( s < 86400 )); then
+    printf '%dh%dm' "$((s / 3600))" "$(((s % 3600) / 60))"
+  else
+    printf '%dd%dh' "$((s / 86400))" "$(((s % 86400) / 3600))"
+  fi
+}
+
+version_ge() {
+  local a="$1" b="$2"
+  [[ "$(printf '%s\n%s\n' "$b" "$a" | sort -V | head -n 1)" == "$b" ]]
+}
+
+# Global state populated by collect_all()
+CAPPED=0
+REG_EXISTS=0
+REG_VALID=0
+REG_AGE_S=-1
+REG_ORGS=0
+REG_NODES=0
+REG_OWN_ORG_PEERS=0
+
+LINKS_JSON="[]"
+GN_LINKS_TSV=""
+GN_TOTAL=0
+GN_UP=0
+
+UNITS_TSV=""
+UNITS_TOTAL=0
+UNITS_OK=0
+UNITS_FAILED=""
+UNITS_SHOW_ERR=""
+
+SAS_TSV=""
+SA_EST_TOTAL=0
+SA_CONN_TOTAL=0
+SA_V4_EST=0
+SA_V6_EST=0
+SWANCTL_ERR=""
+
+BABEL_PROTOS_TSV=""
+BABEL_NBRS_TSV=""
+BABEL_ROUTES_TSV=""
+BIRDC_ERR=""
+BABEL_NBR_TOTAL=0
+BABEL_BEST_TOTAL=0
+
+JOINED_PEERS_TSV=""
+EXIT_SUMMARY=""
+EXIT_KIND="none"
+EXIT_PEER=""
+EXIT_IFACE=""
+EXIT_COST="null"
+EXIT_RTT_MS="null"
+BGP_VULTR_STATE=""
+
+DIAG_CHECKS_TSV=""
+DIAG_PASS=0
+DIAG_WARN=0
+DIAG_FAIL=0
+
+add_diag() {
+  local level="$1" name="$2" detail="$3"
+  DIAG_CHECKS_TSV+="${level}"$'\t'"${name}"$'\t'"${detail}"$'\n'
+  case "$level" in
+    PASS) DIAG_PASS=$((DIAG_PASS + 1)) ;;
+    WARN) DIAG_WARN=$((DIAG_WARN + 1)) ;;
+    FAIL) DIAG_FAIL=$((DIAG_FAIL + 1)) ;;
+  esac
+}
+
+collect_traffic_cap() {
+  CAPPED=0
+  if [[ "$TRAFFIC_CAP_ENABLED" == "1" && -e /run/traffic-cap/capped ]]; then
+    CAPPED=1
+  fi
+}
+
+collect_registry() {
+  REG_EXISTS=0
+  REG_VALID=0
+  REG_AGE_S=-1
+  REG_ORGS=0
+  REG_NODES=0
+  REG_OWN_ORG_PEERS=0
+
+  if [[ -s "$REGISTRY_FILE" ]]; then
+    REG_EXISTS=1
+    local mtime now
+    if mtime=$(stat -c %Y "$REGISTRY_FILE" 2>/dev/null); then
+      now=$(date +%s)
+      REG_AGE_S=$((now - mtime))
+    fi
+    local reg_summary
+    if reg_summary=$(jq -r --arg org "$ORG" --arg cn "$CN" '
+      if type == "array" then
+        [
+          length,
+          ([.[].nodes[]?] | length),
+          ([.[] | select(.organization? == $org) | .nodes[]?.common_name | select(. != $cn)] | unique | length)
+        ] | @tsv
+      else
+        error("unexpected registry type")
+      end
+    ' "$REGISTRY_FILE" 2>/dev/null); then
+      REG_VALID=1
+      IFS=$'\t' read -r REG_ORGS REG_NODES REG_OWN_ORG_PEERS <<<"$reg_summary"
+    fi
+  fi
+}
+
+collect_units() {
+  local -a units=(
+    "gravity-rules.service"
+    "sys-subsystem-net-devices-gravity.device"
+  )
+  [[ "$RANET_ENABLED" == "1" ]] && units+=("gravity.service")
+  if [[ "$IPSEC_ENABLED" == "1" ]]; then
+    units+=("strongswan-swanctl.service" "charon-kernel.service" "gravity-ipsec.service")
+  fi
+  [[ "$BIRD_ENABLED" == "1" ]] && units+=("bird.service")
+  [[ "$SRV6_ENABLED" == "1" ]] && units+=("gravity-srv6.service")
+  [[ "$DIVI_ENABLED" == "1" ]] && units+=("tayga@divi.service" "tayga@nat64.service")
+  [[ "$RELOAD_ENABLED" == "1" ]] && units+=("gravity-registry.timer" "gravity-registry.service")
+  [[ "$BLACKHOLE_TIMER" == "1" ]] && units+=("gravity-blackhole-check.timer" "gravity-blackhole-check.service")
+
+  UNITS_TSV=""
+  UNITS_TOTAL=0
+  UNITS_OK=0
+  UNITS_FAILED=""
+  UNITS_SHOW_ERR=""
+
+  local show_out=""
+  if ! show_out=$(systemctl show --property=Id,ActiveState,SubState,Result,ConditionResult -- "${units[@]}" 2>&1); then
+    UNITS_SHOW_ERR="${show_out%%$'\n'*}"
+    return 0
+  fi
+
+  local parsed
+  parsed=$(awk -v capped="$CAPPED" '
+    function flush() {
+      if (id == "") return
+      is_oneshot_timer_svc = (id == "gravity-registry.service" || id == "gravity-blackhole-check.service")
+      is_cap_managed = (id == "bird.service" || id == "strongswan-swanctl.service" || id == "gravity-ipsec.service" || id == "gravity-registry.timer" || id == "gravity-registry.service")
+      if (capped == "1" && is_cap_managed && active != "active") {
+        health = "capped"
+      } else if (cond == "no" && active == "inactive") {
+        health = "skipped"
+      } else if (is_oneshot_timer_svc) {
+        if (active == "active" || active == "activating" || (active == "inactive" && (result == "success" || result == ""))) {
+          health = "ok"
+        } else {
+          health = "fail"
+        }
+      } else {
+        if (active == "active") {
+          health = "ok"
+        } else {
+          health = "fail"
+        }
+      }
+      printf "%s\t%s\t%s\t%s\t%s\n", id, health, active, sub_st, (result != "" ? result : "-")
+      id = ""; active = ""; sub_st = ""; result = ""; cond = ""
+    }
+    /^$/ { flush(); next }
+    /^Id=/ { id = substr($0, 4); next }
+    /^ActiveState=/ { active = substr($0, 13); next }
+    /^SubState=/ { sub_st = substr($0, 10); next }
+    /^Result=/ { result = substr($0, 8); next }
+    /^ConditionResult=/ { cond = substr($0, 17); next }
+    END { flush() }
+  ' <<<"$show_out")
+
+  UNITS_TSV="$parsed"
+  local u health _a _s _r
+  while IFS=$'\t' read -r u health _a _s _r; do
+    [[ -z "$u" ]] && continue
+    UNITS_TOTAL=$((UNITS_TOTAL + 1))
+    if [[ "$health" == "ok" || "$health" == "capped" || "$health" == "skipped" ]]; then
+      UNITS_OK=$((UNITS_OK + 1))
+    else
+      UNITS_FAILED+="${UNITS_FAILED:+, }${u}(${_a}/${_r})"
+    fi
+  done <<<"$UNITS_TSV"
+}
+
+collect_links() {
+  LINKS_JSON=$(ip -j -d -s link show 2>/dev/null || printf '[]')
+
+  GN_LINKS_TSV=$(jq -r '
+    .[] | select(.ifname | test("^(gn|swan)")) |
+    [
+      .ifname,
+      (if ((.flags // []) | index("UP")) != null then "UP" else "DOWN" end),
+      (.mtu // 0),
+      (.master // "-"),
+      (.linkinfo.info_data.if_id // "-"),
+      (.stats64.rx.bytes // 0),
+      (.stats64.tx.bytes // 0),
+      (.stats64.rx.packets // 0),
+      (.stats64.tx.packets // 0),
+      (.stats64.rx.errors // 0),
+      (.stats64.tx.errors // 0),
+      (([.altnames[]? | select(startswith("Peer: "))] | .[0]) // "-")
+    ] | @tsv
+  ' <<<"$LINKS_JSON" 2>/dev/null || true)
+
+  GN_TOTAL=0
+  GN_UP=0
+  local ifname up _rest
+  while IFS=$'\t' read -r ifname up _rest; do
+    [[ -z "$ifname" ]] && continue
+    GN_TOTAL=$((GN_TOTAL + 1))
+    [[ "$up" == "UP" ]] && GN_UP=$((GN_UP + 1))
+  done <<<"$GN_LINKS_TSV"
+}
+
+collect_sas() {
+  SAS_TSV=""
+  SA_EST_TOTAL=0
+  SA_CONN_TOTAL=0
+  SA_V4_EST=0
+  SA_V6_EST=0
+  SWANCTL_ERR=""
+
+  [[ "$IPSEC_ENABLED" != "1" ]] && return 0
+  if (( IS_ROOT == 0 )); then
+    SWANCTL_ERR="requires root"
+    return 0
+  fi
+
+  local raw=""
+  if ! raw=$(swanctl --list-sas 2>&1); then
+    SWANCTL_ERR="${raw%%$'\n'*}"
+    return 0
+  fi
+
+  SAS_TSV=$(awk '
+    function norm_gn(hex,   h) {
+      h = tolower(hex)
+      sub(/^0x/, "", h)
+      while (length(h) < 8) h = "0" h
+      return "gn" h
+    }
+    function emit(state_c, iface_c) {
+      if (ike_name == "") return
+      printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+        peer_org, peer_cn, family, ike_state, state_c, iface_c,
+        remote_ip, est_s, rx_b, tx_b, rx_p, tx_p, ike_id
+    }
+    function flush_ike() {
+      if (ike_name == "") return
+      if (has_child && !child_emitted) {
+        emit(child_state, child_iface)
+      } else if (!has_child) {
+        emit("-", "-")
+      }
+    }
+    /^[^[:space:]].*: #[0-9]+,/ {
+      flush_ike()
+      ike_name = $1; sub(/:$/, "", ike_name)
+      split($0, p, ", ")
+      ike_id = p[1]; sub(/^.*#/, "", ike_id)
+      ike_state = p[2]
+      remote_ip = "-"; family = "-"
+      peer_org = "-"; peer_cn = "-"
+      est_s = 0
+      has_child = 0; child_emitted = 0
+      child_state = "-"; child_iface = "-"
+      rx_b = 0; tx_b = 0; rx_p = 0; tx_p = 0
+      next
+    }
+    /^[[:space:]]+remote[[:space:]]+/ {
+      if (match($0, /'\''[^'\'']*'\''/)) {
+        rid = substr($0, RSTART + 1, RLENGTH - 2)
+        if (rid == "%any") {
+          peer_org = "-"
+          peer_cn = "(any)"
+        } else {
+          if (match(rid, /O=[^,]+/)) peer_org = substr(rid, RSTART + 2, RLENGTH - 2)
+          if (match(rid, /CN=[^,]+/)) peer_cn = substr(rid, RSTART + 3, RLENGTH - 3)
+        }
+      }
+      if (match($0, /@ [^[]+/)) {
+        remote_ip = substr($0, RSTART + 2, RLENGTH - 2)
+        family = (index(remote_ip, ":") > 0 ? "ip6" : "ip4")
+      }
+      next
+    }
+    /^[[:space:]]+established [0-9]+s ago/ {
+      if (match($0, /established [0-9]+s/)) {
+        est_s = substr($0, RSTART + 12, RLENGTH - 13) + 0
+      }
+      next
+    }
+    /^[[:space:]]+[^[:space:]]+: #[0-9]+, reqid [0-9]+,/ {
+      if (has_child && !child_emitted) {
+        emit(child_state, child_iface)
+      }
+      has_child = 1
+      child_emitted = 0
+      split($0, cp, ", ")
+      child_state = cp[3]
+      child_iface = "-"
+      rx_b = 0; tx_b = 0; rx_p = 0; tx_p = 0
+      next
+    }
+    /^[[:space:]]+in[[:space:]]+/ {
+      if (match($0, /\|0x[0-9a-fA-F]+/)) {
+        child_iface = norm_gn(substr($0, RSTART + 1, RLENGTH - 1))
+      }
+      if (match($0, /[0-9]+ bytes,[[:space:]]*[0-9]+ packets/)) {
+        s = substr($0, RSTART, RLENGTH)
+        split(s, nums, /[^0-9]+/)
+        rx_b = nums[1] + 0
+        rx_p = nums[2] + 0
+      }
+      next
+    }
+    /^[[:space:]]+out[[:space:]]+/ {
+      if (child_iface == "-" && match($0, /\|0x[0-9a-fA-F]+/)) {
+        child_iface = norm_gn(substr($0, RSTART + 1, RLENGTH - 1))
+      }
+      if (match($0, /[0-9]+ bytes,[[:space:]]*[0-9]+ packets/)) {
+        s = substr($0, RSTART, RLENGTH)
+        split(s, nums, /[^0-9]+/)
+        tx_b = nums[1] + 0
+        tx_p = nums[2] + 0
+      }
+      emit(child_state, child_iface)
+      child_emitted = 1
+      next
+    }
+    END { flush_ike() }
+  ' <<<"$raw")
+
+  local sa_counts
+  sa_counts=$(awk -F'\t' '
+    !seen[$13]++ {
+      if ($4 == "ESTABLISHED") {
+        est++
+        if ($3 == "ip4") v4++
+        else if ($3 == "ip6") v6++
+      } else if ($4 == "CONNECTING") {
+        conn++
+      }
+    }
+    END { printf "%d\t%d\t%d\t%d\n", est+0, conn+0, v4+0, v6+0 }
+  ' <<<"$SAS_TSV")
+  IFS=$'\t' read -r SA_EST_TOTAL SA_CONN_TOTAL SA_V4_EST SA_V6_EST <<<"$sa_counts"
+}
+
+collect_babel() {
+  BABEL_PROTOS_TSV=""
+  BABEL_NBRS_TSV=""
+  BABEL_ROUTES_TSV=""
+  BIRDC_ERR=""
+  BABEL_NBR_TOTAL=0
+  BABEL_BEST_TOTAL=0
+  BGP_VULTR_STATE=""
+
+  [[ "$BIRD_ENABLED" != "1" ]] && return 0
+  if (( IS_ROOT == 0 )); then
+    BIRDC_ERR="requires root"
+    return 0
+  fi
+
+  local protos_raw=""
+  if ! protos_raw=$(birdc "show protocols" 2>&1); then
+    BIRDC_ERR="${protos_raw%%$'\n'*}"
+    return 0
+  fi
+
+  BABEL_PROTOS_TSV=$(awk '
+    /^BIRD / || /^Name / || /^$/ { next }
+    {
+      info = ""
+      for (i = 6; i <= NF; i++) info = info (info == "" ? "" : " ") $i
+      printf "%s\t%s\t%s\t%s\t%s\t%s\n", $1, $2, $3, $4, $5, (info == "" ? "-" : info)
+    }
+  ' <<<"$protos_raw")
+
+  BGP_VULTR_STATE=$(awk -F'\t' '$1 == "vultr" { print $4 ( $6 != "-" ? " (" $6 ")" : "" ); exit }' <<<"$BABEL_PROTOS_TSV")
+
+  local nbrs_raw=""
+  if nbrs_raw=$(birdc "show babel neighbors" 2>/dev/null); then
+    BABEL_NBRS_TSV=$(awk '
+      /^BIRD / || /^babel/ || /^IP address/ || /^$/ { next }
+      NF >= 7 && $2 ~ /^(gn|swan)/ {
+        rtt = (NF >= 8 ? $8 : "-")
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $2, $1, $3, $4, $5, $6, $7, rtt
+      }
+    ' <<<"$nbrs_raw")
+  fi
+
+  local routes_raw=""
+  if routes_raw=$(birdc "show babel routes" 2>/dev/null); then
+    BABEL_ROUTES_TSV=$(awk '
+      /^BIRD / || /^babel/ || /^Prefix/ || /^$/ { next }
+      {
+        if ($2 == "from") {
+          pfx = $1 " from " $3
+          idx = 4
+        } else {
+          pfx = $1
+          idx = 2
+        }
+        nh = $(idx)
+        iface = $(idx + 1)
+        metric = $(idx + 2)
+        f = $(idx + 3)
+        if (f == "*" || f == "+") {
+          flag = f
+          seqno = $(idx + 4)
+          expires = $(idx + 5)
+        } else {
+          flag = "-"
+          seqno = $(idx + 3)
+          expires = $(idx + 4)
+        }
+        if (iface ~ /^(gn|swan)/) {
+          printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", pfx, nh, iface, metric, flag, seqno, expires
+        }
+      }
+    ' <<<"$routes_raw")
+  fi
+
+  local _if _rest
+  while IFS=$'\t' read -r _if _rest; do
+    [[ -z "$_if" ]] && continue
+    BABEL_NBR_TOTAL=$((BABEL_NBR_TOTAL + 1))
+  done <<<"$BABEL_NBRS_TSV"
+
+  BABEL_BEST_TOTAL=$(awk -F'\t' '$5 == "*" { c++ } END { print c + 0 }' <<<"$BABEL_ROUTES_TSV")
+}
+
+correlate_peers() {
+  # Build unified peer table keyed by interface name (plus any SA without interface).
+  # Output columns:
+  # 1:org 2:cn 3:iface 4:link_up 5:fam 6:ike_st 7:child_st 8:cost 9:nbr_routes
+  # 10:hellos 11:rtt 12:rx_b 13:tx_b 14:rx_p 15:tx_p 16:best_routes 17:remote_ip 18:est_s
+  local tmp_links="$TMP_DIR/links.tsv" tmp_sas="$TMP_DIR/sas.tsv" tmp_nbrs="$TMP_DIR/nbrs.tsv" tmp_routes="$TMP_DIR/routes.tsv"
+
+  printf '%s\n' "$GN_LINKS_TSV" >"$tmp_links"
+  printf '%s\n' "$SAS_TSV" >"$tmp_sas"
+  printf '%s\n' "$BABEL_NBRS_TSV" >"$tmp_nbrs"
+  printf '%s\n' "$BABEL_ROUTES_TSV" >"$tmp_routes"
+
+  JOINED_PEERS_TSV=$(awk -F'\t' '
+    FILENAME == ARGV[1] {
+      if ($1 == "") next
+      lnk_seen[$1] = 1
+      lnk_up[$1] = $2
+      lnk_rxb[$1] = $6; lnk_txb[$1] = $7
+      lnk_rxp[$1] = $8; lnk_txp[$1] = $9
+      lnk_alt[$1] = $12
+      if ($12 ~ /^Peer: /) {
+        if (match($12, /O=[^,]+/)) lnk_org[$1] = substr($12, RSTART + 2, RLENGTH - 2)
+        if (match($12, /CN=[^, ]+/)) lnk_cn[$1] = substr($12, RSTART + 3, RLENGTH - 3)
+      }
+      next
+    }
+    FILENAME == ARGV[2] {
+      if ($1 == "") next
+      iface = $6
+      if (iface != "-" && ($4 == "ESTABLISHED" || !(iface in sa_ike))) {
+        sa_org[iface] = $1
+        sa_cn[iface] = $2
+        sa_fam[iface] = $3
+        sa_ike[iface] = $4
+        sa_cst[iface] = $5
+        sa_rip[iface] = $7
+        sa_est[iface] = $8
+        sa_rxb[iface] = $9
+        sa_txb[iface] = $10
+        sa_rxp[iface] = $11
+        sa_txp[iface] = $12
+      }
+      next
+    }
+    FILENAME == ARGV[3] {
+      if ($1 == "") next
+      nbr_cost[$1] = $3
+      nbr_routes[$1] = $4
+      nbr_hellos[$1] = $5
+      nbr_rtt[$1] = $8
+      next
+    }
+    FILENAME == ARGV[4] {
+      if ($1 == "" || $5 != "*") next
+      best_cnt[$3]++
+      next
+    }
+    END {
+      for (ifc in lnk_seen) {
+        org = (ifc in sa_org ? sa_org[ifc] : (ifc in lnk_org ? lnk_org[ifc] : "-"))
+        cn = (ifc in sa_cn ? sa_cn[ifc] : (ifc in lnk_cn ? lnk_cn[ifc] : "-"))
+        fam = (ifc in sa_fam ? sa_fam[ifc] : "-")
+        ike = (ifc in sa_ike ? sa_ike[ifc] : "-")
+        cst = (ifc in sa_cst ? sa_cst[ifc] : "-")
+        cost = (ifc in nbr_cost ? nbr_cost[ifc] : "-")
+        nrt = (ifc in nbr_routes ? nbr_routes[ifc] : "-")
+        hel = (ifc in nbr_hellos ? nbr_hellos[ifc] : "-")
+        rtt = (ifc in nbr_rtt ? nbr_rtt[ifc] : "-")
+        rxb = (ifc in sa_rxb ? sa_rxb[ifc] : lnk_rxb[ifc])
+        txb = (ifc in sa_txb ? sa_txb[ifc] : lnk_txb[ifc])
+        rxp = (ifc in sa_rxp ? sa_rxp[ifc] : lnk_rxp[ifc])
+        txp = (ifc in sa_txp ? sa_txp[ifc] : lnk_txp[ifc])
+        brc = (ifc in best_cnt ? best_cnt[ifc] : 0)
+        rip = (ifc in sa_rip ? sa_rip[ifc] : "-")
+        est = (ifc in sa_est ? sa_est[ifc] : 0)
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
+          org, cn, ifc, lnk_up[ifc], fam, ike, cst, cost, nrt, hel, rtt, rxb, txb, rxp, txp, brc, rip, est
+      }
+    }
+  ' "$tmp_links" "$tmp_sas" "$tmp_nbrs" "$tmp_routes" | sort -t$'\t' -k1,1 -k2,2 -k5,5)
+
+  # Determine exit summary + structured exit fields
+  EXIT_KIND="none"
+  EXIT_PEER=""
+  EXIT_IFACE=""
+  EXIT_COST="null"
+  EXIT_RTT_MS="null"
+  if [[ "$BIRD_ENABLED" != "1" ]]; then
+    EXIT_KIND="disabled"
+    EXIT_SUMMARY="disabled"
+  elif [[ "$BIRD_EXIT" == "1" ]]; then
+    EXIT_KIND="local"
+    EXIT_SUMMARY="local exit (bgp vultr: ${BGP_VULTR_STATE:-unknown})"
+  else
+    local exit_line
+    exit_line=$(awk -F'\t' -v pfx="::/0 from ${BACKBONE_PREFIX}" '$1 == pfx && $5 == "*" { print $3 "\t" $4; exit }' <<<"$BABEL_ROUTES_TSV")
+    if [[ -n "$exit_line" ]]; then
+      local e_ifc e_cost e_info e_peer e_rtt
+      IFS=$'\t' read -r e_ifc e_cost <<<"$exit_line"
+      e_info=$(awk -F'\t' -v i="$e_ifc" '$3 == i {
+        p = ($1 != "-" ? $1 "/" $2 : $2)
+        print p "\t" $11
+        exit
+      }' <<<"$JOINED_PEERS_TSV")
+      IFS=$'\t' read -r e_peer e_rtt <<<"$e_info"
+      EXIT_KIND="peer"
+      EXIT_PEER="${e_peer:-$e_ifc}"
+      EXIT_IFACE="$e_ifc"
+      EXIT_COST="$e_cost"
+      if [[ -n "$e_rtt" && "$e_rtt" != "-" ]]; then
+        EXIT_RTT_MS=$(awk -v r="$e_rtt" 'BEGIN { printf "%.1f", r }')
+        EXIT_SUMMARY="via ${EXIT_PEER} rtt=${EXIT_RTT_MS}ms (${e_ifc}, cost=${e_cost})"
+      else
+        EXIT_SUMMARY="via ${EXIT_PEER} (${e_ifc}, cost=${e_cost})"
+      fi
+    else
+      EXIT_SUMMARY="none (no ::/0 from ${BACKBONE_PREFIX})"
+    fi
+  fi
+}
+
+run_passive_diag() {
+  DIAG_CHECKS_TSV=""
+  DIAG_PASS=0
+  DIAG_WARN=0
+  DIAG_FAIL=0
+
+  # 1. Traffic-cap
+  if (( CAPPED == 1 )); then
+    add_diag "WARN" "traffic-cap" "cap engaged (/run/traffic-cap/capped present); Gravity units intentionally paused"
+  elif [[ "$TRAFFIC_CAP_ENABLED" == "1" ]]; then
+    add_diag "PASS" "traffic-cap" "uncapped"
+  fi
+
+  # 2. Systemd units
+  if [[ -n "$UNITS_SHOW_ERR" ]]; then
+    add_diag "FAIL" "systemd-units" "systemctl show failed: ${UNITS_SHOW_ERR}"
+  elif (( UNITS_TOTAL == 0 )); then
+    add_diag "FAIL" "systemd-units" "no systemd unit status collected"
+  elif [[ -n "$UNITS_FAILED" ]]; then
+    add_diag "FAIL" "systemd-units" "${UNITS_OK}/${UNITS_TOTAL} ok; unhealthy: ${UNITS_FAILED}"
+  else
+    add_diag "PASS" "systemd-units" "${UNITS_OK}/${UNITS_TOTAL} healthy"
+  fi
+
+  # 3. Registry
+  if [[ "$RELOAD_ENABLED" == "1" || "$IPSEC_ENABLED" == "1" || "$RANET_ENABLED" == "1" ]]; then
+    if (( REG_EXISTS == 0 )); then
+      add_diag "FAIL" "registry" "missing or empty: $REGISTRY_FILE"
+    elif (( REG_VALID == 0 )); then
+      add_diag "FAIL" "registry" "invalid JSON in $REGISTRY_FILE"
+    elif [[ "$RELOAD_ENABLED" == "1" ]] && (( REG_AGE_S > 3600 )); then
+      add_diag "WARN" "registry" "stale ($(fmt_age "$REG_AGE_S") old; ${REG_ORGS} orgs, ${REG_NODES} nodes)"
+    else
+      add_diag "PASS" "registry" "valid (${REG_ORGS} orgs, ${REG_NODES} nodes, age $(fmt_age "$REG_AGE_S"))"
+    fi
+  fi
+
+  # 4. Kernel sysctls
+  local sysctl_bad=""
+  check_sysctl() {
+    local key="$1" want="$2" got="missing" path=""
+    path="/proc/sys/${key//./\/}"
+    if [[ -r "$path" ]]; then
+      read -r got <"$path" || got="unreadable"
+    fi
+    if [[ "$got" != "$want" ]]; then
+      sysctl_bad+="${sysctl_bad:+, }${key}=${got}(want ${want})"
+    fi
+  }
+  check_sysctl "net.vrf.strict_mode" "1"
+  check_sysctl "net.ipv4.tcp_l3mdev_accept" "0"
+  check_sysctl "net.ipv4.udp_l3mdev_accept" "0"
+  check_sysctl "net.ipv4.raw_l3mdev_accept" "0"
+  check_sysctl "net.ipv4.conf.all.forwarding" "1"
+  check_sysctl "net.ipv6.conf.all.forwarding" "1"
+  if version_ge "$KERNEL_VERSION" "6.19"; then
+    check_sysctl "net.ipv4.icmp_errors_extension_mask" "1"
+    check_sysctl "net.ipv6.icmp.errors_extension_mask" "1"
+  fi
+  if [[ -n "$sysctl_bad" ]]; then
+    add_diag "FAIL" "sysctls" "$sysctl_bad"
+  else
+    add_diag "PASS" "sysctls" "VRF/forwarding/l3mdev sysctls match"
+  fi
+
+  # 5. Core VRF and TUN devices
+  local dev_bad=""
+  dev_bad=$(jq -r --arg tbl "$TABLE" --arg sful "$STATEFUL_TABLE" --arg sles "$STATELES_TABLE" --arg divi "$DIVI_ENABLED" '
+    def find($n): [.[] | select(.ifname == $n)] | .[0];
+    def is_up: ((.flags // []) | index("UP")) != null;
+    [
+      (find("gravity") as $g |
+        if $g == null then "gravity:missing"
+        elif ($g | is_up | not) then "gravity:DOWN"
+        elif $g.linkinfo.info_kind != "vrf" then "gravity:not-vrf"
+        elif (($g.linkinfo.info_data.table | tostring) != $tbl) then "gravity:table=" + ($g.linkinfo.info_data.table | tostring)
+        elif (($g.group | tostring) != "1") then "gravity:group=" + ($g.group | tostring)
+        else empty end),
+      (find("stateful") as $sf |
+        if $sf == null then "stateful:missing"
+        elif ($sf | is_up | not) then "stateful:DOWN"
+        elif (($sf.linkinfo.info_data.table | tostring) != $sful) then "stateful:table=" + ($sf.linkinfo.info_data.table | tostring)
+        else empty end),
+      (find("stateles") as $sl |
+        if $sl == null then "stateles:missing"
+        elif ($sl | is_up | not) then "stateles:DOWN"
+        elif (($sl.linkinfo.info_data.table | tostring) != $sles) then "stateles:table=" + ($sl.linkinfo.info_data.table | tostring)
+        else empty end),
+      (if $divi == "1" then
+        (find("divi") as $d |
+          if $d == null then "divi:missing"
+          elif ($d | is_up | not) then "divi:DOWN"
+          elif $d.mtu != 1380 then "divi:mtu=" + ($d.mtu | tostring)
+          else empty end),
+        (find("nat64") as $n |
+          if $n == null then "nat64:missing"
+          elif ($n | is_up | not) then "nat64:DOWN"
+          elif $n.mtu != 1380 then "nat64:mtu=" + ($n.mtu | tostring)
+          else empty end)
+      else empty end)
+    ] | join(", ")
+  ' <<<"$LINKS_JSON" 2>/dev/null || echo "jq-error")
+  local divi_str=""
+  [[ "$DIVI_ENABLED" == "1" ]] && divi_str=", divi, nat64"
+  if [[ -n "$dev_bad" ]]; then
+    add_diag "FAIL" "core-devices" "$dev_bad"
+  else
+    add_diag "PASS" "core-devices" "gravity(t${TABLE},grp=1), stateful(t${STATEFUL_TABLE}), stateles(t${STATELES_TABLE})${divi_str} up"
+  fi
+
+  # 6. Mesh local route in VRF table
+  if [[ -n "$ADDRESSES" ]]; then
+    local vrf_local_raw missing_addrs="" addr_ip
+    vrf_local_raw=$(ip -j -6 route show table "$TABLE" type local 2>/dev/null || echo "[]")
+    for a in $ADDRESSES; do
+      addr_ip="${a%%/*}"
+      if ! jq -e --arg ip "$addr_ip" 'any(.[]; .dst == $ip)' <<<"$vrf_local_raw" >/dev/null 2>&1; then
+        missing_addrs+="${missing_addrs:+, }${addr_ip}"
+      fi
+    done
+    if [[ -n "$missing_addrs" ]]; then
+      add_diag "FAIL" "vrf-local-route" "missing local route in table ${TABLE} for: ${missing_addrs} (try: networkctl reconfigure gravity)"
+    else
+      add_diag "PASS" "vrf-local-route" "mesh local route(s) present in table ${TABLE}"
+    fi
+  fi
+
+  # 7. IP rules
+  local r4 r6 rule_bad=""
+  r4=$(ip -j -4 rule show 2>/dev/null || echo "[]")
+  r6=$(ip -j -6 rule show 2>/dev/null || echo "[]")
+  if jq -e 'any(.[]; .priority == 0)' <<<"$r4" >/dev/null 2>&1; then
+    rule_bad+="${rule_bad:+, }ip4:pref0-present"
+  fi
+  if jq -e 'any(.[]; .priority == 0)' <<<"$r6" >/dev/null 2>&1; then
+    rule_bad+="${rule_bad:+, }ip6:pref0-present"
+  fi
+  if ! jq -e 'any(.[]; .priority == 2000 and has("l3mdev") and .action == "unreachable")' <<<"$r6" >/dev/null 2>&1; then
+    rule_bad+="${rule_bad:+, }ip6:missing-pref2000-l3mdev"
+  fi
+  if ! jq -e 'any(.[]; .priority == 3000 and .table == "local")' <<<"$r6" >/dev/null 2>&1; then
+    rule_bad+="${rule_bad:+, }ip6:missing-pref3000-local"
+  fi
+  if [[ "$SRV6_ENABLED" == "1" ]]; then
+    if ! jq -e 'any(.[]; .priority == 500 and (.table == "localsid" or .table == 100))' <<<"$r6" >/dev/null 2>&1; then
+      rule_bad+="${rule_bad:+, }ip6:missing-pref500-localsid"
+    fi
+  fi
+  local srv6_str=""
+  [[ "$SRV6_ENABLED" == "1" ]] && srv6_str=", localsid(500)"
+  if [[ -n "$rule_bad" ]]; then
+    add_diag "FAIL" "ip-rules" "$rule_bad"
+  else
+    add_diag "PASS" "ip-rules" "pref 0 removed; l3mdev(2000), local(3000)${srv6_str} ok"
+  fi
+
+  # 8. SRv6 localsid table
+  if [[ "$SRV6_ENABLED" == "1" && -n "$SRV6_PREFIX" ]]; then
+    local lsid_json lsid_bad=""
+    lsid_json=$(ip -j -6 route show table localsid 2>/dev/null || echo "[]")
+    lsid_bad=$(jq -r --arg pfx "$SRV6_PREFIX" '
+      [
+        (if any(.[]; .type == "blackhole" and .dst == "default") then empty else "missing blackhole default" end),
+        (if any(.[]; .dst == ($pfx + "6::1") and .encap.action == "End.DT6") then empty else "missing " + $pfx + "6::1 End.DT6" end),
+        (if any(.[]; .dst == ($pfx + "6::2") and .encap.action == "End") then empty else "missing " + $pfx + "6::2 End" end),
+        (if any(.[]; .dst == ($pfx + "6::3") and .encap.action == "End.DT6") then empty else "missing " + $pfx + "6::3 End.DT6" end)
+      ] | join(", ")
+    ' <<<"$lsid_json" 2>/dev/null || echo "localsid-parse-error")
+    if [[ -n "$lsid_bad" ]]; then
+      add_diag "FAIL" "srv6-localsid" "$lsid_bad"
+    else
+      add_diag "PASS" "srv6-localsid" "all 4 localsid routes installed (${SRV6_PREFIX}6::{1,2,3} + blackhole)"
+    fi
+  fi
+
+  # 9. SADR / divi return-path fibmatch leak check
+  local probe_src="" probe_dst=""
+  if [[ "$DIVI_ENABLED" == "1" && -n "$DIVI_PREFIX" ]]; then
+    probe_src="${DIVI_PREFIX%%::/*}::1"
+  elif [[ -n "$ADDRESSES" ]]; then
+    probe_src="${ADDRESSES%% *}"
+    probe_src="${probe_src%%/*}"
+  fi
+  if [[ -n "$BABEL_ROUTES_TSV" ]]; then
+    probe_dst=$(awk -F'\t' -v self="${BIRD_PREFIX:-NONE}" '
+      $5 == "*" && $1 ~ /^2a0c:b641:69c:.*::\/60 from / {
+        split($1, a, " ")
+        if (a[1] != self) {
+          sub(/::\/60$/, "::1", a[1])
+          print a[1]
+          exit
+        }
+      }
+    ' <<<"$BABEL_ROUTES_TSV")
+  fi
+  [[ -z "$probe_dst" ]] && probe_dst="2a0c:b641:69c::1"
+
+  if [[ -n "$probe_src" ]]; then
+    local fm_out fm_dev
+    if fm_out=$(ip -j -6 route get fibmatch "$probe_dst" from "$probe_src" 2>&1); then
+      fm_dev=$(jq -r '.[0].dev // "unknown"' <<<"$fm_out" 2>/dev/null || echo "unknown")
+      if [[ "$fm_dev" == "gravity" ]]; then
+        add_diag "PASS" "sadr-fibmatch" "fibmatch ${probe_dst} from ${probe_src} -> dev gravity"
+      else
+        add_diag "FAIL" "sadr-fibmatch" "LEAK: fibmatch ${probe_dst} from ${probe_src} -> dev ${fm_dev} (expected gravity; try: networkctl reconfigure gravity or reboot)"
+      fi
+    else
+      add_diag "FAIL" "sadr-fibmatch" "fibmatch failed for ${probe_dst} from ${probe_src}: ${fm_out}"
+    fi
+  fi
+
+  # 10. nftables loop prevention
+  if (( IS_ROOT == 0 )); then
+    add_diag "WARN" "nft-loop-guard" "skipped (requires root)"
+  else
+    local nft_out="" nft_res=""
+    if nft_out=$(nft -j list table inet gravity-loop-prevention 2>&1); then
+      nft_res=$(jq -r '
+        [.nftables[]? | select(.rule) | .rule.expr[]? | select(.counter) | .counter] | .[0] |
+        if . == null then "missing-counter" else "\(.packets)\t\(.bytes)" end
+      ' <<<"$nft_out" 2>/dev/null || echo "parse-error")
+      if [[ "$nft_res" == "missing-counter" || "$nft_res" == "parse-error" ]]; then
+        add_diag "WARN" "nft-loop-guard" "table present but counter parse failed"
+      else
+        local drop_pkts drop_bytes
+        IFS=$'\t' read -r drop_pkts drop_bytes <<<"$nft_res"
+        if (( drop_pkts > 0 )); then
+          add_diag "WARN" "nft-loop-guard" "dropped ${drop_pkts} looped outer ESP packet(s) ($(fmt_bytes "$drop_bytes"))"
+        else
+          add_diag "PASS" "nft-loop-guard" "active (0 looped packets dropped)"
+        fi
+      fi
+    else
+      add_diag "WARN" "nft-loop-guard" "unable to read inet gravity-loop-prevention (${nft_out%%$'\n'*})"
+    fi
+  fi
+
+  # 11. IPsec & Babel consistency (skip deep peer checks when intentionally traffic-capped or unprivileged)
+  if (( CAPPED == 0 )); then
+    if [[ "$IPSEC_ENABLED" == "1" ]]; then
+      if (( IS_ROOT == 0 )); then
+        add_diag "WARN" "ipsec-sas" "skipped (requires root)"
+      elif [[ -n "$SWANCTL_ERR" ]]; then
+        add_diag "FAIL" "ipsec-sas" "swanctl failed: $SWANCTL_ERR"
+      elif (( SA_EST_TOTAL == 0 )); then
+        add_diag "FAIL" "ipsec-sas" "0 established IKE SAs (${SA_CONN_TOTAL} connecting)"
+      else
+        add_diag "PASS" "ipsec-sas" "${SA_EST_TOTAL} established (v4=${SA_V4_EST}, v6=${SA_V6_EST}), ${SA_CONN_TOTAL} connecting"
+      fi
+    fi
+
+    if [[ "$BIRD_ENABLED" == "1" ]]; then
+      if (( IS_ROOT == 0 )); then
+        add_diag "WARN" "babel-routing" "skipped (requires root)"
+      elif [[ -n "$BIRDC_ERR" ]]; then
+        add_diag "FAIL" "babel-routing" "birdc failed: $BIRDC_ERR"
+      else
+        local babel_up
+        babel_up=$(awk -F'\t' '$2 == "Babel" { print $4; exit }' <<<"$BABEL_PROTOS_TSV")
+        if [[ "$babel_up" != "up" ]]; then
+          add_diag "FAIL" "babel-routing" "babel protocol state is '${babel_up:-missing}'"
+        elif (( BABEL_NBR_TOTAL == 0 )); then
+          add_diag "FAIL" "babel-routing" "0 active Babel neighbors"
+        else
+          add_diag "PASS" "babel-routing" "${BABEL_NBR_TOTAL} neighbors, ${BABEL_BEST_TOTAL} best routes"
+        fi
+
+        if [[ "$BIRD_EXIT" == "1" ]]; then
+          if [[ "$BGP_VULTR_STATE" == up* ]]; then
+            add_diag "PASS" "exit-bgp" "vultr BGP ${BGP_VULTR_STATE}"
+          else
+            add_diag "FAIL" "exit-bgp" "vultr BGP state: ${BGP_VULTR_STATE:-missing}"
+          fi
+        elif [[ "$EXIT_KIND" == "none" ]]; then
+          add_diag "WARN" "exit-route" "no best ::/0 from ${BACKBONE_PREFIX} exit route"
+        else
+          add_diag "PASS" "exit-route" "$EXIT_SUMMARY"
+        fi
+      fi
+    fi
+
+    # Cross-check gn* links <-> SA <-> Babel (gated on enabled components & root)
+    if (( IS_ROOT == 1 )) && [[ -n "$JOINED_PEERS_TSV" ]] && [[ "$IPSEC_ENABLED" == "1" || "$BIRD_ENABLED" == "1" ]]; then
+      local link_issues
+      link_issues=$(awk -F'\t' -v ipsec="$IPSEC_ENABLED" -v bird="$BIRD_ENABLED" '
+        {
+          if ($4 != "UP") down++
+          if (ipsec == "1") {
+            if ($6 == "-") no_sa++
+            if ($6 == "ESTABLISHED" && $7 == "INSTALLED" && ($14 + 0) == 0 && ($15 + 0) > 0) zero_rx++
+          }
+          if (bird == "1") {
+            if ($8 == "-") no_babel++
+            else {
+              if (($8 + 0) >= 65535) unreach++
+              if (($10 + 0) < 12) lossy++
+            }
+          }
+        }
+        END {
+          printf "%d\t%d\t%d\t%d\t%d\t%d\n", down+0, no_sa+0, zero_rx+0, no_babel+0, unreach+0, lossy+0
+        }
+      ' <<<"$JOINED_PEERS_TSV")
+      local n_down n_nosa n_zrx n_nobabel n_unreach n_lossy
+      IFS=$'\t' read -r n_down n_nosa n_zrx n_nobabel n_unreach n_lossy <<<"$link_issues"
+      local anom=""
+      (( n_down > 0 )) && anom+="${anom:+, }${n_down} link(s) DOWN"
+      (( n_nosa > 0 )) && anom+="${anom:+, }${n_nosa} gn* missing SA"
+      (( n_zrx > 0 )) && anom+="${anom:+, }${n_zrx} tunnel(s) 0-RX"
+      (( n_nobabel > 0 )) && anom+="${anom:+, }${n_nobabel} link(s) missing Babel nbr"
+      (( n_unreach > 0 )) && anom+="${anom:+, }${n_unreach} Babel cost>=65535"
+      (( n_lossy > 0 )) && anom+="${anom:+, }${n_lossy} lossy (hellos<12)"
+      if [[ -n "$anom" ]]; then
+        add_diag "WARN" "tunnel-health" "$anom (inspect with: gravity peers --missing)"
+      else
+        add_diag "PASS" "tunnel-health" "all ${GN_TOTAL} gn* links healthy"
+      fi
+    fi
+  fi
+}
+
+collect_all() {
+  collect_traffic_cap
+  collect_registry
+  collect_units
+  collect_links
+  collect_sas
+  collect_babel
+  correlate_peers
+  run_passive_diag
+}
+
+print_diag_rows() {
+  local level name detail badge
+  while IFS=$'\t' read -r level name detail; do
+    [[ -z "$level" ]] && continue
+    case "$level" in
+      PASS) badge="${C_GREEN}PASS${C_RESET}" ;;
+      WARN) badge="${C_YELLOW}WARN${C_RESET}" ;;
+      FAIL) badge="${C_RED}FAIL${C_RESET}" ;;
+      *) badge="$level" ;;
+    esac
+    printf '  [%s] %-16s %s\n' "$badge" "$name" "$detail"
+  done <<<"$DIAG_CHECKS_TSV"
+}
+
+print_peer_table() {
+  local filter_mode="$1" # "summary", "all", "missing", "org:<name>"
+  local show_conn="${2:-0}"
+
+  printf '%s%-15s %-15s %-12s %-4s %-12s %-6s %-6s %-8s %-15s %-6s%s\n' \
+    "$C_BOLD" "ORG" "PEER" "IFACE" "FAM" "SA" "COST" "HELLO" "RTT" "RX / TX" "ROUTES" "$C_RESET"
+
+  local shown=0 omitted=0
+  local org cn ifc up fam ike cst cost _nrt hel rtt rxb txb rxp txp brc _rip _est
+  while IFS=$'\t' read -r org cn ifc up fam ike cst cost _nrt hel rtt rxb txb rxp txp brc _rip _est; do
+    [[ -z "$ifc" ]] && continue
+    local is_bad=0
+    if [[ "$up" != "UP" || "$ike" != "ESTABLISHED" || "$cost" == "-" ]]; then
+      is_bad=1
+    elif (( rxp == 0 && txp > 0 )); then
+      is_bad=1
+    elif [[ "$cost" != "-" ]] && (( cost >= 65535 || hel < 12 )); then
+      is_bad=1
+    fi
+
+    case "$filter_mode" in
+      missing)
+        (( is_bad == 0 )) && continue
+        ;;
+      org:*)
+        local target_org="${filter_mode#org:}"
+        [[ "$org" != "$target_org" ]] && continue
+        ;;
+      summary)
+        if [[ "$org" != "$ORG" && "$org" != "gowee" && "$org" != "gowee-isolated" ]] && (( is_bad == 0 )); then
+          omitted=$((omitted + 1))
+          continue
+        fi
+        ;;
+      all)
+        ;;
+    esac
+
+    local sa_str="$ike"
+    if [[ "$up" != "UP" ]]; then
+      sa_str="IF_DOWN"
+    elif [[ "$ike" == "ESTABLISHED" && "$cst" == "INSTALLED" ]]; then
+      if (( rxp == 0 && txp > 0 )); then
+        sa_str="0-RX"
+      else
+        sa_str="ESTABLISHED"
+      fi
+    fi
+
+    local rtt_str="-"
+    if [[ "$rtt" != "-" ]]; then
+      rtt_str=$(awk -v r="$rtt" 'BEGIN { printf "%.1fms", r }')
+    fi
+    local hel_str="-"
+    [[ "$hel" != "-" ]] && hel_str="${hel}/16"
+    local traf_str
+    traf_str="$(fmt_bytes "$rxb")/$(fmt_bytes "$txb")"
+
+    local line_color=""
+    if (( is_bad == 1 )); then
+      line_color="$C_YELLOW"
+      [[ "$up" != "UP" || "$ike" == "-" ]] && line_color="$C_RED"
+    fi
+
+    printf '%s%-15.15s %-15.15s %-12s %-4s %-12s %-6s %-6s %-8s %-15s %-6s%s\n' \
+      "$line_color" "$org" "$cn" "$ifc" "$fam" "$sa_str" "$cost" "$hel_str" "$rtt_str" "$traf_str" "$brc" "$C_RESET"
+    shown=$((shown + 1))
+  done <<<"$JOINED_PEERS_TSV"
+
+  if (( shown == 0 )); then
+    printf '  %s(no matching tunnels)%s\n' "$C_DIM" "$C_RESET"
+  fi
+  if (( omitted > 0 )); then
+    printf '  %s... and %d other peer link(s) (use: gravity peers or gravity --all)%s\n' "$C_DIM" "$omitted" "$C_RESET"
+  fi
+
+  if (( show_conn == 1 && SA_CONN_TOTAL > 0 )); then
+    printf '\n%sConnecting SAs (%d):%s\n' "$C_BOLD" "$SA_CONN_TOTAL" "$C_RESET"
+    printf '%s%-15s %-15s %-5s %-12s %-38s%s\n' "$C_BOLD" "ORG" "PEER" "FAM" "STATE" "REMOTE" "$C_RESET"
+    awk -F'\t' '$4 == "CONNECTING" { printf "%-15.15s %-15.15s %-5s %-12s %-38s\n", $1, $2, $3, $4, $7 }' <<<"$SAS_TSV"
+  fi
+}
+
+print_routes_table() {
+  if [[ -n "$BIRDC_ERR" ]]; then
+    echo "birdc unavailable: $BIRDC_ERR" >&2
+    return 1
+  fi
+  if [[ -z "$BABEL_ROUTES_TSV" ]]; then
+    echo "(no babel routes)"
+    return 0
+  fi
+
+  local tmp_peers="$TMP_DIR/routes_peers.tsv" tmp_routes="$TMP_DIR/routes_list.tsv"
+  printf '%s\n' "$JOINED_PEERS_TSV" >"$tmp_peers"
+  printf '%s\n' "$BABEL_ROUTES_TSV" >"$tmp_routes"
+
+  printf '%s%-40s %-24s %-11s %-6s %-8s %-8s%s\n' \
+    "$C_BOLD" "PREFIX" "NEXT-HOP PEER" "IFACE" "COST" "RTT" "EXPIRY" "$C_RESET"
+
+  awk -F'\t' -v all="$OPT_ALL" -v filt="$OPT_ROUTE_PREFIX" -v bb="::/0 from ${BACKBONE_PREFIX}" '
+    FILENAME == ARGV[1] {
+      if ($3 != "") {
+        peer[$3] = ($1 != "-" ? $1 "/" $2 : $2)
+        rtt[$3] = ($11 != "-" ? sprintf("%.1fms", $11) : "-")
+      }
+      next
+    }
+    FILENAME == ARGV[2] {
+      if ($1 == "") next
+      if (!all && $5 != "*") next
+      if (filt != "" && index($1, filt) == 0) next
+      if (!all && filt == "" && $1 ~ /^::\/0 from / && $1 != bb) next
+      p = ($3 in peer ? peer[$3] : "unknown")
+      r = ($3 in rtt ? rtt[$3] : "-")
+      printf "%-40.40s %-24.24s %-11s %-6s %-8s %-8s %s\n",
+        $1, p, $3, $4, r, $7, ($5 == "*" ? "*" : $5)
+    }
+  ' "$tmp_peers" "$tmp_routes"
+}
+
+run_active_probes() {
+  echo
+  printf '%sActive Probes%s\n' "$C_BOLD" "$C_RESET"
+
+  if (( IS_ROOT == 0 )); then
+    echo "  Skipped active probes (requires root)"
+    return 0
+  fi
+
+  if (( CAPPED == 1 )); then
+    echo "  Skipped active probes (traffic-cap active)"
+    return 0
+  fi
+
+  local vrf_exec="ip vrf exec gravity"
+  local src_ip=""
+  if [[ -n "$ADDRESSES" ]]; then
+    src_ip="${ADDRESSES%% *}"
+    src_ip="${src_ip%%/*}"
+  fi
+
+  if [[ "$BIRD_ENABLED" == "1" && -n "$BABEL_ROUTES_TSV" ]]; then
+    local targets
+    targets=$(awk -F'\t' -v self="${BIRD_PREFIX:-NONE}" '
+      $5 == "*" && $1 ~ /^2a0c:b641:69c:f[0-9a-f]{3}::\/60 from ::\/0$/ {
+        split($1, a, " ")
+        if (a[1] != self) {
+          sub(/::\/60$/, "::1", a[1])
+          print a[1] "\t" $3 "\t" $4
+        }
+      }
+    ' <<<"$BABEL_ROUTES_TSV" | sort -u)
+
+    if [[ -n "$targets" ]]; then
+      printf '  %sFleet /60 mesh reachability:%s\n' "$C_BOLD" "$C_RESET"
+      local tip tif tcost p_out rtt_val ping_cmd_src=()
+      [[ -n "$src_ip" ]] && ping_cmd_src=(-I "$src_ip")
+      while IFS=$'\t' read -r tip tif tcost; do
+        [[ -z "$tip" ]] && continue
+        if p_out=$($vrf_exec ping -6 -c 2 -W 1 "${ping_cmd_src[@]}" "$tip" 2>&1); then
+          rtt_val=$(awk -F'/' '/rtt|round-trip/ { printf "%.1fms", $5 }' <<<"$p_out")
+          printf '    [%sOK%s]   %-28s via %-11s (cost=%-4s rtt=%s)\n' \
+            "$C_GREEN" "$C_RESET" "$tip" "$tif" "$tcost" "${rtt_val:-ok}"
+        else
+          printf '    [%sFAIL%s] %-28s via %-11s (cost=%s)\n' \
+            "$C_RED" "$C_RESET" "$tip" "$tif" "$tcost"
+        fi
+      done <<<"$targets"
+    fi
+  fi
+
+  if [[ -n "$BLACKHOLE_SCRIPT" && -r "$BLACKHOLE_SCRIPT" ]]; then
+    echo
+    printf '  %sTransit blackhole screen:%s\n' "$C_BOLD" "$C_RESET"
+    local -a bh_args=()
+    (( OPT_ALL_LINKS == 1 )) && bh_args+=("--all-links")
+    sh "$BLACKHOLE_SCRIPT" "${bh_args[@]}" | awk '{print "    " $0}' || true
+  fi
+}
+
+render_status() {
+  local health_badge
+  if (( DIAG_FAIL > 0 )); then
+    health_badge="${C_RED}FAIL (${DIAG_FAIL} fail, ${DIAG_WARN} warn)${C_RESET}"
+  elif (( DIAG_WARN > 0 )); then
+    health_badge="${C_YELLOW}WARN (${DIAG_WARN} warn, ${DIAG_PASS} pass)${C_RESET}"
+  else
+    health_badge="${C_GREEN}HEALTHY (${DIAG_PASS}/${DIAG_PASS} pass)${C_RESET}"
+  fi
+
+  local mesh_disp="${ADDRESSES:-none}"
+  local reg_disp="disabled"
+  if [[ "$RELOAD_ENABLED" == "1" || "$IPSEC_ENABLED" == "1" || "$RANET_ENABLED" == "1" ]]; then
+    if (( REG_VALID == 1 )); then
+      reg_disp="${REG_NODES} nodes/${REG_ORGS} orgs, ${REG_OWN_ORG_PEERS} peers in ${ORG:-org} ($(fmt_age "$REG_AGE_S") ago)"
+    elif (( REG_EXISTS == 1 )); then
+      reg_disp="invalid JSON"
+    else
+      reg_disp="missing"
+    fi
+  fi
+
+  local cap_tag=""
+  (( CAPPED == 1 )) && cap_tag=" [TRAFFIC-CAP ENGAGED]"
+
+  local ipsec_disp="disabled"
+  if [[ "$IPSEC_ENABLED" == "1" ]]; then
+    ipsec_disp="${SA_EST_TOTAL} est (v4=${SA_V4_EST}, v6=${SA_V6_EST}), ${SA_CONN_TOTAL} connecting"
+  fi
+  local babel_disp="disabled"
+  if [[ "$BIRD_ENABLED" == "1" ]]; then
+    babel_disp="${BABEL_NBR_TOTAL} neighbors  |  ${BABEL_BEST_TOTAL} best routes"
+  fi
+
+  printf '%sGravity Overlay Status%s  [%s]\n' "$C_BOLD" "$C_RESET" "$health_badge"
+  printf '  Host:      %s  (org=%s, cn=%s, mesh=%s)\n' "$HOST" "${ORG:--}" "$CN" "$mesh_disp"
+  printf '  Prefixes:  bird=%s  srv6=%s  divi=%s\n' \
+    "${BIRD_PREFIX:--}" "${SRV6_PREFIX:+${SRV6_PREFIX}6::/64}" "${DIVI_PREFIX:--}"
+  printf '  Services:  %d/%d healthy%s%s\n' \
+    "$UNITS_OK" "$UNITS_TOTAL" \
+    "$cap_tag" \
+    "${UNITS_FAILED:+ (unhealthy: ${UNITS_FAILED})}"
+  printf '  Registry:  %s\n' "$reg_disp"
+  printf '  Tunnels:   gn*=%d/%d UP  |  IPsec: %s\n' \
+    "$GN_UP" "$GN_TOTAL" "$ipsec_disp"
+  printf '  Babel:     %s  |  Exit: %s\n' \
+    "$babel_disp" "$EXIT_SUMMARY"
+
+  echo
+  if (( OPT_ALL == 1 )); then
+    print_peer_table "all" 0
+  else
+    print_peer_table "summary" 0
+  fi
+
+  if (( DIAG_FAIL > 0 || DIAG_WARN > 0 )); then
+    echo
+    printf '%sAlerts:%s\n' "$C_BOLD" "$C_RESET"
+    local lvl nm det badge
+    while IFS=$'\t' read -r lvl nm det; do
+      [[ "$lvl" == "WARN" || "$lvl" == "FAIL" ]] || continue
+      badge="${C_YELLOW}WARN${C_RESET}"
+      [[ "$lvl" == "FAIL" ]] && badge="${C_RED}FAIL${C_RESET}"
+      printf '  [%s] %-16s %s\n' "$badge" "$nm" "$det"
+    done <<<"$DIAG_CHECKS_TSV"
+  fi
+}
+
+render_json() {
+  local checks_json units_json peers_json
+  checks_json=$(jq -Rn '
+    [inputs | select(length > 0) | split("\t") | {level: .[0], name: .[1], detail: .[2]}]
+  ' <<<"$DIAG_CHECKS_TSV")
+
+  units_json=$(jq -Rn '
+    [inputs | select(length > 0) | split("\t") | {unit: .[0], health: .[1], active: .[2], sub: .[3], result: .[4]}]
+  ' <<<"$UNITS_TSV")
+
+  peers_json=$(jq -Rn '
+    [inputs | select(length > 0) | split("\t") | {
+      org: .[0], cn: .[1], iface: .[2], up: .[3], family: .[4],
+      ike_state: .[5], child_state: .[6],
+      babel_cost: (try (.[7] | tonumber) catch null),
+      babel_routes: (try (.[8] | tonumber) catch null),
+      hellos: (try (.[9] | tonumber) catch null),
+      rtt_ms: (try (.[10] | tonumber) catch null),
+      rx_bytes: (try (.[11] | tonumber) catch 0), tx_bytes: (try (.[12] | tonumber) catch 0),
+      rx_packets: (try (.[13] | tonumber) catch 0), tx_packets: (try (.[14] | tonumber) catch 0),
+      best_routes: (try (.[15] | tonumber) catch 0), remote_ip: .[16]
+    }]
+  ' <<<"$JOINED_PEERS_TSV")
+
+  jq -n \
+    --arg host "$HOST" \
+    --arg org "$ORG" \
+    --arg cn "$CN" \
+    --arg addresses "$ADDRESSES" \
+    --arg bird_prefix "$BIRD_PREFIX" \
+    --arg srv6_prefix "$SRV6_PREFIX" \
+    --arg divi_prefix "$DIVI_PREFIX" \
+    --arg exit_summary "$EXIT_SUMMARY" \
+    --arg exit_kind "$EXIT_KIND" \
+    --arg exit_peer "$EXIT_PEER" \
+    --arg exit_iface "$EXIT_IFACE" \
+    --argjson exit_cost "$EXIT_COST" \
+    --argjson exit_rtt_ms "$EXIT_RTT_MS" \
+    --argjson capped "$( (( CAPPED == 1 )) && echo true || echo false )" \
+    --argjson reg_exists "$( (( REG_EXISTS == 1 )) && echo true || echo false )" \
+    --argjson reg_valid "$( (( REG_VALID == 1 )) && echo true || echo false )" \
+    --argjson reg_age_s "$REG_AGE_S" \
+    --argjson reg_orgs "$REG_ORGS" \
+    --argjson reg_nodes "$REG_NODES" \
+    --argjson reg_own_org_peers "$REG_OWN_ORG_PEERS" \
+    --argjson units_total "$UNITS_TOTAL" \
+    --argjson units_ok "$UNITS_OK" \
+    --argjson gn_total "$GN_TOTAL" \
+    --argjson gn_up "$GN_UP" \
+    --argjson sa_est "$SA_EST_TOTAL" \
+    --argjson sa_conn "$SA_CONN_TOTAL" \
+    --argjson sa_v4 "$SA_V4_EST" \
+    --argjson sa_v6 "$SA_V6_EST" \
+    --argjson babel_nbrs "$BABEL_NBR_TOTAL" \
+    --argjson babel_best "$BABEL_BEST_TOTAL" \
+    --argjson diag_pass "$DIAG_PASS" \
+    --argjson diag_warn "$DIAG_WARN" \
+    --argjson diag_fail "$DIAG_FAIL" \
+    --argjson checks "$checks_json" \
+    --argjson units "$units_json" \
+    --argjson peers "$peers_json" \
+    '{
+      host: $host,
+      org: $org,
+      cn: $cn,
+      addresses: ($addresses | split(" ") | map(select(length > 0))),
+      bird_prefix: $bird_prefix,
+      srv6_prefix: $srv6_prefix,
+      divi_prefix: $divi_prefix,
+      capped: $capped,
+      registry: {exists: $reg_exists, valid: $reg_valid, age_s: $reg_age_s, orgs: $reg_orgs, nodes: $reg_nodes, own_org_peers: $reg_own_org_peers},
+      units: {total: $units_total, healthy: $units_ok, items: $units},
+      links: {gn_total: $gn_total, gn_up: $gn_up},
+      ipsec: {established: $sa_est, connecting: $sa_conn, v4: $sa_v4, v6: $sa_v6},
+      babel: {
+        neighbors: $babel_nbrs,
+        best_routes: $babel_best,
+        exit: $exit_summary,
+        exit_detail: {kind: $exit_kind, peer: $exit_peer, iface: $exit_iface, cost: $exit_cost, rtt_ms: $exit_rtt_ms}
+      },
+      diag: {pass: $diag_pass, warn: $diag_warn, fail: $diag_fail, checks: $checks},
+      peers: $peers
+    }'
+}
+
+init_colors
+
+case "$CMD" in
+  status)
+    collect_all
+    if (( OPT_JSON == 1 )); then
+      render_json
+    else
+      render_status
+    fi
+    ;;
+  diag)
+    collect_all
+    if (( OPT_JSON == 1 )); then
+      render_json
+    else
+      printf '%sGravity Diagnostics — %s (org=%s, cn=%s)%s\n' "$C_BOLD" "$HOST" "${ORG:--}" "$CN" "$C_RESET"
+      print_diag_rows
+      if (( OPT_ACTIVE == 1 )); then
+        run_active_probes
+      else
+        printf '\n%sTip:%s run with --active for live mesh pings and transit blackhole screening.\n' "$C_DIM" "$C_RESET"
+      fi
+    fi
+    if (( DIAG_FAIL > 0 )); then
+      exit 1
+    fi
+    ;;
+  peers)
+    collect_all
+    local_mode="all"
+    if (( OPT_MISSING == 1 )); then
+      local_mode="missing"
+    elif [[ -n "$OPT_ORG" ]]; then
+      local_mode="org:${OPT_ORG}"
+    fi
+    print_peer_table "$local_mode" "$OPT_CONNECTING"
+    ;;
+  routes)
+    collect_all
+    print_routes_table
+    ;;
+  blackhole)
+    if (( IS_ROOT == 0 )); then
+      echo "gravity blackhole must run as root" >&2
+      exit 2
+    fi
+    if [[ -z "$BLACKHOLE_SCRIPT" || ! -r "$BLACKHOLE_SCRIPT" ]]; then
+      echo "Blackhole script not available (deploy with colmena apply)" >&2
+      exit 1
+    fi
+    bh_args=()
+    (( OPT_ALL_LINKS == 1 )) && bh_args+=("--all-links")
+    exec sh "$BLACKHOLE_SCRIPT" "${bh_args[@]}"
+    ;;
+  watch)
+    trap 'rm -rf "$TMP_DIR"; exit 0' INT TERM
+    while true; do
+      collect_all
+      [[ -t 1 ]] && printf '\033[H\033[2J'
+      printf '%s[%s]%s ' "$C_DIM" "$(date '+%H:%M:%S')" "$C_RESET"
+      render_status
+      sleep "$OPT_WATCH_INTERVAL"
+    done
+    ;;
+esac

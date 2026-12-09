@@ -123,22 +123,64 @@
               "$DISKO_SCRIPT" "''${DISK_ARGS[@]}"
               echo "==> Done: $PWD/main.raw"
             '';
-        in
-        {
-          packages = nixpkgs.lib.listToAttrs (
-            (map
-              (name: {
-                name = "build-${name}-image";
-                value = build-image "build-${name}-image" name;
-              })
-              hostNames)
+
+          gravityHosts = builtins.filter
+            (name: self.colmenaHive.nodes.${name}.config.services.gravity.enable or false)
+            hostNames;
+
+          gravityAssets = pkgs.linkFarm "gravity-fleet-assets" (
+            [
+              {
+                name = "gravity.sh";
+                path = ./modules/gravity/gravity.sh;
+              }
+            ]
             ++ (map
               (name: {
-                name = "build-luks-${name}-image";
-                value = build-image "build-luks-${name}-image" name;
+                name = "hosts/${name}.env";
+                path = pkgs.writeText "${name}.env" (import ./modules/gravity/env.nix {
+                  inherit (nixpkgs) lib;
+                  config = self.colmenaHive.nodes.${name}.config;
+                });
               })
-              luksHosts)
+              gravityHosts)
           );
+
+          gravityFleet = pkgs.writeShellApplication {
+            name = "gravity";
+            runtimeInputs = [
+              pkgs.coreutils
+              pkgs.jq
+              pkgs.openssh
+            ];
+            text = ''
+              export GRAVITY_FLEET_HOSTS=${nixpkgs.lib.escapeShellArg (builtins.concatStringsSep " " gravityHosts)}
+              export GRAVITY_INFRA_DOMAIN=${nixpkgs.lib.escapeShellArg infraDomain}
+              export GRAVITY_FLEET_ASSETS=${gravityAssets}
+
+              ${builtins.readFile ./modules/gravity/gravity-fleet.sh}
+            '';
+          };
+        in
+        {
+          packages =
+            (nixpkgs.lib.listToAttrs (
+              (map
+                (name: {
+                  name = "build-${name}-image";
+                  value = build-image "build-${name}-image" name;
+                })
+                hostNames)
+              ++ (map
+                (name: {
+                  name = "build-luks-${name}-image";
+                  value = build-image "build-luks-${name}-image" name;
+                })
+                luksHosts)
+            ))
+            // {
+              gravity = gravityFleet;
+            };
         }
       ) // {
       colmenaHive = colmenaHive;

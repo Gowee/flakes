@@ -249,6 +249,15 @@ If `mtr` shows normal RTT to the exit host's Gravity hop (`<100 ms`) then jumps 
    - Prefer `colmena apply --reboot` whenever `gravity.network` changes. Rebooting clears the stale live FIB/SADR state reliably.
    - Untested in-place workaround to try before rebooting: explicitly delete the SADR subtree node with `from` (`ip -6 route del 2a0c:b641:69c::/48 from 2a0c:b641:69c::/48 dev gravity metric 1024`), run `networkctl reconfigure gravity`, and re-verify `fibmatch`.
 
+### Gravity status & diagnostics CLI (`gravity`)
+
+Both a per-host `gravity` command (`modules/gravity/gravity.sh`) and a workstation fleet wrapper (`nix run .#gravity` via `modules/gravity/gravity-fleet.sh`) are available:
+
+- Fleet-wide status + pairwise mesh matrix: `nix run .#gravity` (accepts `--hosts a,b`, `--jump <bastion>`, `--fallback`, `--no-mesh`, `--json`).
+- Fleet-wide diagnostics: `nix run .#gravity -- diag` (exits non-zero if any host has `FAIL` or is unreachable).
+- Single-host passthrough: `nix run .#gravity -- <host> [status|diag [--active]|peers [--missing|--org <name>]|routes [--all]|blackhole|watch]`.
+- On-host CLI requires `root` for `swanctl`, `birdc`, `nft`, and VRF `ping` probes (`diag` returns non-zero only on `FAIL`). `--fallback` streams local flake-eval `env.nix` metadata + `gravity.sh`, so it reflects the local flake rather than deployed host state if a host has drifted.
+
 ### Force-push safety
 
 Before `--force-with-lease`, check `git log @{u}..HEAD` to confirm you're not about to clobber a peer's push.

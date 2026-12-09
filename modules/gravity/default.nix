@@ -10,6 +10,30 @@ let
   cfg = config.services.gravity;
   stateful = config.systemd.network.netdevs.stateful.vrfConfig.Table;
   stateles = config.systemd.network.netdevs.stateles.vrfConfig.Table;
+
+  gravityCli = pkgs.writeShellApplication {
+    name = "gravity";
+    runtimeInputs =
+      [
+        pkgs.coreutils
+        pkgs.gawk
+        pkgs.jq
+        pkgs.iproute2
+        pkgs.iputils
+        pkgs.nftables
+        config.systemd.package
+      ]
+      ++ lib.optional cfg.bird.enable config.services.bird.package
+      ++ lib.optional cfg.ipsec.enable config.services.strongswan-swanctl.package;
+    text = ''
+      ${import ./env.nix {
+        inherit lib config;
+        blackholeScript = toString ./check-blackhole.sh;
+      }}
+
+      ${builtins.readFile ./gravity.sh}
+    '';
+  };
 in
 {
   imports = [ inputs.strongswan-kernel-rust.nixosModules.default ];
@@ -128,6 +152,8 @@ in
 
   config = mkIf cfg.enable (mkMerge [
     ({
+      environment.systemPackages = [ gravityCli ];
+
       boot.kernelModules = [
         "vrf"
         "tun" # tun for tayga
