@@ -466,6 +466,20 @@ in
           ''}
         '';
       };
+      # BIRD's Babel emits a wildcard retraction plus a 10 ms Hello on
+      # graceful shutdown (`birdc down`). Those updates travel over `gn*`,
+      # so bird must stop before the units that own the links do. Start
+      # order is reversed on stop, hence `after` here. Without it systemd
+      # runs the shutdown stop jobs in parallel and charon-kernel can
+      # delete `gn*` first, leaving peers to fall back to Babel timers.
+      # `systemd-networkd` is ordered too so the VRF (and the .device
+      # unit the tunnel services BindsTo) outlives bird.
+      systemd.services.bird.after =
+        [ "systemd-networkd.service" ]
+        ++ lib.optionals cfg.ipsec.enable [
+          "charon-kernel.service"
+          "gravity-ipsec.service"
+        ];
     })
     (mkIf cfg.bird.exit.enable {
       sops.secrets.bgp_passwd = {
