@@ -143,6 +143,24 @@
   systemd.services.systemd-sulogin.enable = false;
   systemd.services."debug-shell.service".enable = false;
 
+  # TODO(cleanup): Remove this temporary unit (and /persist/oci/scripts/arm-watch.sh)
+  # once OCI A1.Flex instance `arm-free-01` has been provisioned.
+  systemd.services.oci-arm-watch = {
+    description = "Temporary OCI A1.Flex capacity retry watcher";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "network-online.target" ];
+    wants = [ "network-online.target" ];
+    unitConfig.ConditionPathExists = "/persist/oci/scripts/arm-watch.sh";
+    path = with pkgs; [ bash coreutils curl gnugrep ];
+    serviceConfig = {
+      Type = "simple";
+      WorkingDirectory = "/persist/oci";
+      ExecStart = "${pkgs.bash}/bin/bash /persist/oci/scripts/arm-watch.sh";
+      Restart = "on-failure";
+      RestartSec = "30s";
+    };
+  };
+
   users.users.root.hashedPassword = "!";
   users.users.root.openssh.authorizedKeys.keys = [
     "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBOVTLe5ElQ9zegq5F99LWvi4S5YlH5J0tut+Jxwp/FaNZmgSK6uEY7ySu4r/dKn+dwIwHEej152BMZO2/hGjhmw="
