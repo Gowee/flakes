@@ -1,4 +1,4 @@
-{ config, pkgs, infraDomain, ... }:
+{ config, lib, pkgs, infraDomain, ... }:
 
 {
   imports =
@@ -88,8 +88,29 @@
   # List services that you want to enable:
 
   # Enable the OpenSSH daemon.
-  services.openssh.enable = true;
-  services.openssh.settings.PasswordAuthentication = false;
+  services.openssh = {
+    enable = true;
+    hostKeys = [
+      {
+        type = "rsa";
+        bits = 4096;
+        path = "/persist/etc/ssh/ssh_host_rsa_key";
+      }
+      {
+        type = "ed25519";
+        path = "/persist/etc/ssh/ssh_host_ed25519_key";
+      }
+      {
+        type = "mldsa44-ed25519";
+        path = "/persist/etc/ssh/ssh_host_mldsa44_ed25519_key";
+      }
+    ];
+    settings = {
+      PermitRootLogin = "prohibit-password";
+      PasswordAuthentication = false;
+      KbdInteractiveAuthentication = false;
+    };
+  };
 
   zramSwap = {
     enable = true;
@@ -153,11 +174,44 @@
   system.stateVersion = "22.05"; # Did you read the comment?
 
 
+  # Low-resource tuning (1 GiB RAM) & journald bounds on /persist
+  nix.settings = {
+    max-jobs = 0;
+    "min-free" = 200 * 1024 * 1024;
+  };
+
+  services.journald.settings.Journal = {
+    Storage = "persistent";
+    SystemMaxUse = lib.mkForce "100M";
+    SystemKeepFree = lib.mkForce "100M";
+    RuntimeMaxUse = lib.mkForce "50M";
+    MaxRetentionSec = lib.mkForce "2weeks";
+  };
+
   sops = {
     defaultSopsFile = ./secrets.yaml;
     age = {
-      keyFile = "/var/lib/sops.key";
+      keyFile = "/persist/var/lib/sops.key";
       generateKey = false;
     };
+  };
+
+  environment.persistence."/persist" = {
+    hideMounts = true;
+    directories = [
+      "/var/lib/gravity"
+      "/var/lib/vnstat"
+      "/var/lib/nixos"
+      "/var/log/journal"
+      "/var/lib/tut"
+      "/var/lib/traefik"
+      {
+        directory = "/var/lib/private";
+        mode = "0700";
+      }
+    ];
+    files = [
+      "/etc/machine-id"
+    ];
   };
 }

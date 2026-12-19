@@ -1,40 +1,94 @@
 { config, lib, pkgs, modulesPath, ... }:
 
 {
-  imports =
-    [
-      (modulesPath + "/profiles/qemu-guest.nix")
-    ];
+  imports = [
+    (modulesPath + "/profiles/qemu-guest.nix")
+  ];
 
-  boot.initrd.availableKernelModules = [ "ata_piix" "uhci_hcd" "virtio_pci" "virtio_scsi" ];
+  # ── Kernel & OCI Virtio SCSI modules ────────────────────────────────────
+  boot.initrd.availableKernelModules = [
+    "ata_piix"
+    "uhci_hcd"
+    "virtio_pci"
+    "virtio_scsi"
+  ];
   boot.initrd.kernelModules = [ ];
   boot.extraModulePackages = [ ];
 
-  fileSystems."/" =
-    {
-      device = "/dev/disk/by-uuid/cd8bc5c4-ba44-4065-9d2d-8317356b1ebc";
-      fsType = "ext4";
+  # ── Disko: GPT + UEFI ESP + btrfs + tmpfs impermanence ──────────────────
+  disko.devices = {
+    disk = {
+      main = {
+        type = "disk";
+        device = "/dev/sda";
+        imageSize = "5G";
+        content = {
+          type = "gpt";
+          partitions = {
+            ESP = {
+              size = "512M";
+              type = "EF00";
+              content = {
+                type = "filesystem";
+                format = "vfat";
+                mountpoint = "/boot";
+                mountOptions = [ "umask=0077" ];
+              };
+            };
+            root = {
+              size = "100%";
+              content = {
+                type = "btrfs";
+                extraArgs = [ "-f" ];
+                subvolumes = {
+                  "/@nix" = {
+                    mountOptions = [ "compress=zstd" "noatime" ];
+                    mountpoint = "/nix";
+                  };
+                  "/@persist" = {
+                    mountOptions = [ "compress=zstd" ];
+                    mountpoint = "/persist";
+                  };
+                };
+              };
+            };
+          };
+        };
+      };
     };
-
-  fileSystems."/boot" =
-    {
-      device = "/dev/disk/by-uuid/94E8-7477";
-      fsType = "vfat";
+    nodev."/" = {
+      fsType = "tmpfs";
+      mountOptions = [ "size=384M" "mode=755" "nodev" "nosuid" ];
     };
+  };
 
+  # ── No disk swap — zramSwap configured in configuration.nix ────────────
   swapDevices = [ ];
 
-  # Enables DHCP on each ethernet and wireless interface. In case of scripted networking
-  # (the default) this is the recommended approach. When using systemd-networkd it's
-  # still possible to use this option, but it's recommended to use it in conjunction
-  # with explicit per-interface declarations with `networking.interfaces.<interface>.useDHCP`.
-  # networking.useDHCP = lib.mkDefault true;
+  # ── /persist neededForBoot — impermanence requirement ──────────────────
+  fileSystems."/persist".neededForBoot = true;
+
+  # ── Expand btrfs partition on first boot ────────────────────────────────
+  systemd.services.expand-disk = {
+    description = "Expand btrfs partition and filesystem on first boot";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "local-fs.target" ];
+    unitConfig.ConditionFirstBoot = "yes";
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = pkgs.writeShellScript "expand-disk" ''
+        set -eu
+        ${pkgs.cloud-utils}/bin/growpart /dev/sda 2 || true
+        ${pkgs.btrfs-progs}/bin/btrfs filesystem resize max /persist
+      '';
+    };
+  };
+
+  # ── Networking ──────────────────────────────────────────────────────────
   networking.useNetworkd = true;
   networking.useDHCP = false;
-  # networking.interfaces.enp1s0.useDHCP = lib.mkDefault true;
-  # networking.interfaces.enp6s0.useDHCP = lib.mkDefault true;
 
-  # gravity relies on systemd.network
   systemd.network.networks = {
     ethernet = {
       matchConfig.Name = [
@@ -47,6 +101,7 @@
         IPv6AcceptRA = "yes";
         IPv6PrivacyExtensions = "no";
       };
+      linkConfig.RequiredForOnline = true;
     };
   };
 
