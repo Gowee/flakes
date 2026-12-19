@@ -25,6 +25,7 @@
     };
     strongswan-kernel-rust = {
       url = "github:NickCao/strongswan-kernel-rust";
+      inputs.nixpkgs.follows = "nixpkgs";
     };
     nickcao-flakes = {
       url = "github:NickCao/flakes";

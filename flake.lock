@@ -34,11 +34,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796026689,
-        "narHash": "sha256-D95UsazXHYGv3cCKoiKAdkWttY+IewbtrCy1IB/b7rQ=",
+        "lastModified": 1797487853,
+        "narHash": "sha256-VIwO+hqaTPucB9gInsZNw3VCpLr+irPc+nq6IVZhpAc=",
         "owner": "nix-community",
         "repo": "disko",
-        "rev": "b4b178f363e2e301a6137d734414b1c0182690aa",
+        "rev": "a4a30114d91417e1cb2e211418eb8a952cbfd760",
         "type": "github"
       },
       "original": {
@@ -108,11 +108,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1792739756,
-        "narHash": "sha256-s0TeXWG5Ci75Y/Hzon0Z7NrN/fG773Rc54/z6oPFszQ=",
+        "lastModified": 1797613556,
+        "narHash": "sha256-lKaNbpmwVoKm6Red1AC3L2KWmRzlu0KhtDoz3nF4Xxk=",
         "owner": "nix-community",
         "repo": "impermanence",
-        "rev": "fa627f4c8b8e92f58f58a73d99ee4e1304e64eb2",
+        "rev": "2d2055b71d42671d37737ca52deb45851d4ed51b",
         "type": "github"
       },
       "original": {
@@ -124,11 +124,11 @@
     "nickcao-flakes": {
       "flake": false,
       "locked": {
-        "lastModified": 1796083744,
-        "narHash": "sha256-ZFrjHsdVtkYYqk+jebl9IrxmqGjBvcStBVYee/2+D5Q=",
+        "lastModified": 1797093341,
+        "narHash": "sha256-bfNx+IKGNtdiiSWTYx2vxqc3iaeJI844EYDDspTWa0w=",
         "owner": "NickCao",
         "repo": "flakes",
-        "rev": "7150fda6f69db3dfb924032fff60219117b7bcb4",
+        "rev": "817b647fb3b13c05526da3ca088b9cedc6e261af",
         "type": "github"
       },
       "original": {
@@ -176,32 +176,16 @@
     },
     "nixpkgs_2": {
       "locked": {
-        "lastModified": 1796121032,
-        "narHash": "sha256-ktTR7WJl5cgkvMsqlU7QSa49E9jg8R6MwjbjVrbWNc4=",
+        "lastModified": 1797538450,
+        "narHash": "sha256-L+QR2/Mrnz3s/osFfYnHwhWvRuLm4gRwi0CdcWtnN8Y=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "3fa8acbc070dd90e4fca0ddf94ed5d7a891c889b",
+        "rev": "d33083e70a19ddc785e800fe616d5458c4651efb",
         "type": "github"
       },
       "original": {
         "owner": "NixOS",
         "ref": "nixos-26.11",
-        "repo": "nixpkgs",
-        "type": "github"
-      }
-    },
-    "nixpkgs_3": {
-      "locked": {
-        "lastModified": 1794435240,
-        "narHash": "sha256-6AV2Z8qpQ3TUQQdFENWTE39iLuf8MFqWO5QM9iXtnpY=",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "18808198c9047939daaaefad3772c72b4e955116",
-        "type": "github"
-      },
-      "original": {
-        "owner": "NixOS",
-        "ref": "nixos-unstable-small",
         "repo": "nixpkgs",
         "type": "github"
       }
@@ -216,11 +200,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1792871485,
-        "narHash": "sha256-ZB9SmDZUf1QI2VHWnzkCfr1HbK1wJqm0cAGXuov4MyA=",
+        "lastModified": 1797638148,
+        "narHash": "sha256-07eujhE5pzugCLqmBCwbq/dt0u6C+XKcwB17P0uisUo=",
         "owner": "NickCao",
         "repo": "ranet",
-        "rev": "43a4e3b5a7089ee7efbbbb5d475a7885cecaaf14",
+        "rev": "0fa2285000eb8a94a91c7bec7c0d3428a03cd557",
         "type": "github"
       },
       "original": {
@@ -249,11 +233,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795471345,
-        "narHash": "sha256-2p8/wnENYHU2Z79Ir/rpq+V1sMI9mSD6xGAlvlbVBUY=",
+        "lastModified": 1796436265,
+        "narHash": "sha256-FvrkC+tXHYwaAMUzBfKDwbQIvxBHfwhRmUEOt8Tr8gc=",
         "owner": "mic92",
         "repo": "sops-nix",
-        "rev": "d5abe5e53200ad48254e8e6bd95e6cef94e66577",
+        "rev": "c60841d57ffe90c58b845298e873b63cca15afdd",
         "type": "github"
       },
       "original": {
@@ -280,14 +264,16 @@
     },
     "strongswan-kernel-rust": {
       "inputs": {
-        "nixpkgs": "nixpkgs_3"
+        "nixpkgs": [
+          "nixpkgs"
+        ]
       },
       "locked": {
-        "lastModified": 1794968112,
-        "narHash": "sha256-JifUwuw+GWdAg1IhVJYpCJeaG2HJSolmVxbKhQwopE8=",
+        "lastModified": 1797091404,
+        "narHash": "sha256-89FBDdq0I0uHrXB5/Qw20EfQatOmtAk/xt0vn5FvIhc=",
         "owner": "NickCao",
         "repo": "strongswan-kernel-rust",
-        "rev": "4390fa61023318f37e6b26fed79136f084a67145",
+        "rev": "332368e1bae18f7b2703f95e08f8c63e76511a80",
         "type": "github"
       },
       "original": {
