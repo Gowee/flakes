@@ -66,6 +66,29 @@ in
         type = types.listOf types.str;
         default = [ ];
       };
+      proposals = {
+        ike = mkOption {
+          type = types.listOf types.str;
+          default = [
+            "aes256gcm16-prfsha384-ecp384-ke1_mlkem1024"
+            "chacha20poly1305-prfsha384-ecp384-ke1_mlkem1024"
+            "chacha20poly1305-prfsha256-curve25519"
+            "default"
+          ];
+          description = "ordered IKEv2 proposals passed to ranet";
+        };
+        esp = mkOption {
+          type = types.listOf types.str;
+          default = [
+            "aes256gcm16-ecp384-ke1_mlkem1024"
+            "chacha20poly1305-ecp384-ke1_mlkem1024"
+            "chacha20poly1305-curve25519"
+            "chacha20poly1305"
+            "default"
+          ];
+          description = "ordered ESP proposals passed to ranet";
+        };
+      };
     };
     reload.enable = mkEnableOption "auto reload registry";
     blackholeCheck = {
@@ -760,6 +783,10 @@ in
       environment.etc."ranet/config.json".source = (pkgs.formats.json { }).generate "config.json" {
         organization = cfg.ipsec.organization;
         common_name = cfg.ipsec.commonName;
+        proposals = {
+          ike = cfg.ipsec.proposals.ike;
+          esp = cfg.ipsec.proposals.esp;
+        };
         endpoints = builtins.map
           (ep: {
             serial_number = ep.serialNumber;
@@ -793,7 +820,7 @@ in
         in
         {
           path = [
-            inputs.ranet-ipsec.packages.x86_64-linux.default
+            inputs.ranet-ipsec.packages.${pkgs.stdenv.hostPlatform.system}.default
             pkgs.iproute2
           ];
           script = "${command} up";
