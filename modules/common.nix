@@ -40,7 +40,8 @@ in
       "sch_fq"
     ];
     boot.kernel.sysctl = {
-      "net.netfilter.nf_conntrack_max" = 65536;
+      "net.netfilter.nf_conntrack_max" = lib.mkDefault 65536;
+      "net.netfilter.nf_conntrack_buckets" = lib.mkDefault 16384;
       "net.core.default_qdisc" = lib.mkDefault "fq";
       "net.ipv4.tcp_congestion_control" = lib.mkDefault "bbr";
       "net.ipv4.tcp_fastopen" = lib.mkDefault 3;
@@ -49,6 +50,9 @@ in
       # https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes
       "net.core.rmem_max" = lib.mkDefault 7500000;
       "net.core.wmem_max" = lib.mkDefault 7500000;
+      # zram-backed swap: prefer zram over dropping cache, and disable 8-page readahead.
+      "vm.swappiness" = lib.mkDefault 100;
+      "vm.page-cluster" = lib.mkDefault 0;
     };
 
     services.vnstat.enable = true;
