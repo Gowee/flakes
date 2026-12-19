@@ -223,7 +223,8 @@
         "nixpkgs": "nixpkgs_2",
         "ranet-ipsec": "ranet-ipsec",
         "sops-nix": "sops-nix",
-        "strongswan-kernel-rust": "strongswan-kernel-rust"
+        "strongswan-kernel-rust": "strongswan-kernel-rust",
+        "telegram-user-tracker": "telegram-user-tracker"
       }
     },
     "sops-nix": {
@@ -294,6 +295,30 @@
       "original": {
         "owner": "nix-systems",
         "repo": "default",
+        "type": "github"
+      }
+    },
+    "telegram-user-tracker": {
+      "inputs": {
+        "flake-utils": [
+          "flake-utils"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797692614,
+        "narHash": "sha256-12zUZEq+c/l7t85tz70FjzyJu5UJXZo3rOexUVtMa18=",
+        "owner": "Gowee",
+        "repo": "telegram-user-tracker",
+        "rev": "df84442589f96c759a610633d423ea62a7e31f2c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Gowee",
+        "ref": "primary",
+        "repo": "telegram-user-tracker",
         "type": "github"
       }
     }

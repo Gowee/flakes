@@ -6,7 +6,7 @@ Multi-host NixOS configuration using **Nix Flakes**, **Colmena**, **sops-nix**, 
 
 | Host | Status | Special |
 |---|---|---|
-| `nah0` | Active | Shanghai TZ, gateway enabled |
+| `nah0` | Active | Taipei TZ, gateway, Beszel hub, `telegram-user-tracker` |
 | `nah1` | Active | Shanghai TZ, gravity exit |
 | `tyo2` | Active | Tokyo, **impermanence (`@tmp`) + keywa-pin + dedicated IPSec key** |
 | `nium0` | Active | `keywa-sops` (`aliyun` CLI host) |
@@ -40,7 +40,7 @@ modules/
 
 ## `flake.nix` shape
 
-- **Inputs.** Pin every upstream: `nixpkgs`, `flake-utils`, `disko`, `sops-nix`, `colmena`, `impermanence`. Update with `nix flake update`.
+- **Inputs.** Pin every upstream: `nixpkgs`, `flake-utils`, `disko`, `sops-nix`, `colmena`, `impermanence`, `telegram-user-tracker` (on `primary` branch). Update with `nix flake update`.
 - **`infraDomain = "rua.st"`.** Threaded through Colmena `meta`, `specialArgs`, and cross-service URLs. Don't re-stringify `"rua.st"` elsewhere.
 - **`colmenaHive = inputs.colmena.lib.makeHive { ... }`.** Single source of truth for hosts — defined once. `meta.specialArgs = { inherit self inputs; inherit infraDomain; }` flows to every host's NixOS eval. Host entries use function form `{ ... }: { ... }` per Colmena 0.5 convention.
 - **`nixosConfigurations = self.colmenaHive.nodes`.** Derived from the hive; no duplicate `nixosSystem` calls. Build-image script still references `.#nixosConfigurations.<host>.config.system.build.diskoImagesScript`.
@@ -258,6 +258,22 @@ Both a per-host `gravity` command (`modules/gravity/gravity.sh`) and a workstati
 - Single-host passthrough: `nix run .#gravity -- <host> [status|diag [--active]|peers [--missing|--org <name>]|routes [--all]|blackhole|watch]`.
 - Org scoping: `tunnel-health` warnings and `gravity status` peer summaries are scoped to local interface/SA faults and `services.gravity.ownOrgs` (default `gowee`, `gowee-isolated`, merged with `ipsec.organization`) so third-party peers don't cause alert fatigue; external degraded counts appear as an info suffix on `PASS` and remain inspectable via `gravity peers --missing`.
 - On-host CLI requires `root` for `swanctl`, `birdc`, `nft`, and VRF `ping` probes (`diag` returns non-zero only on `FAIL`). `--fallback` streams local flake-eval `env.nix` metadata + `gravity.sh`, so it reflects the local flake rather than deployed host state if a host has drifted.
+
+### `telegram-user-tracker` on `nah0`
+
+`hosts/nah0/tut-pod/default.nix` runs `inputs.telegram-user-tracker.nixosModules.default` natively as `telegram-user-tracker.service` (no Podman) under `tut:tut`, storing `anon.session` in `/var/lib/tut/anon.session` (`StateDirectory = "tut"`) with `sops.secrets.tut-env` (`owner = "tut"`). If the Telegram session ever needs interactive re-authentication:
+
+```bash
+ssh -t root@nah0.rua.st '
+  systemctl stop telegram-user-tracker.service &&
+  systemd-run --pty --wait -p User=tut -p Group=tut \
+    -p EnvironmentFile=/run/secrets/tut-env \
+    -p Environment=SESSION_NAME=/var/lib/tut/anon.session \
+    $(sed -n "s/^ExecStart=//p" /etc/systemd/system/telegram-user-tracker.service)
+'
+# Wait for "Tracker is checking", Ctrl+C, then:
+ssh root@nah0.rua.st 'systemctl start telegram-user-tracker.service'
+```
 
 ### Force-push safety
 

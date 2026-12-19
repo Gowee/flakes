@@ -31,6 +31,11 @@
       url = "github:NickCao/flakes";
       flake = false;
     };
+    telegram-user-tracker = {
+      url = "github:Gowee/telegram-user-tracker/primary";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.flake-utils.follows = "flake-utils";
+    };
   };
 
   outputs = inputs@{ self, nixpkgs, flake-utils, disko, sops-nix, colmena, impermanence, ... }:
