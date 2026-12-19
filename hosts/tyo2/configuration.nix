@@ -43,8 +43,6 @@
   boot.kernelParams = [ "panic=1" "sysrq=0" ];
 
   # ── Sysctl ─────────────────────────────────────────────────────────────
-  # vm.swappiness=100: prefer swap (zram) over OOM kill.
-  #   On zram systems, swap IS RAM-backed — high swappiness is beneficial.
   # rp_filter: strict reverse path filtering (anti-spoofing)
   # accept_redirects=0: reject ICMP redirects (anti-MitM)
   #
@@ -56,7 +54,6 @@
   #   core_pattern:         disable core dumps (info leakage)
   # modules_disabled is set via security.lockKernelModules below (canonical).
   boot.kernel.sysctl = {
-    "vm.swappiness" = 100;
     "net.ipv4.tcp_syncookies" = true;
     "net.ipv4.conf.all.rp_filter" = 1;
     "net.ipv4.conf.default.rp_filter" = 1;

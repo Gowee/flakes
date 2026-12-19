@@ -1,4 +1,4 @@
-# Shared baseline profile for minimal Aliyun CDT ECS instances (tyo3, tyo4, tyo5):
+# Shared baseline profile for minimal Aliyun CDT ECS instances (tyo3, tyo4, tyo5, tyo6):
 #   - 2C / 0.5 GiB (ecs.e-c4m1.large), sub-1 GiB BIOS GRUB + btrfs disko image
 #   - Impermanence (tmpfs / + /persist) with online first-boot disk expansion
 #   - IPv4 DHCP only, gowee-isolated Gravity overlay, 195 GiB max(in/out) traffic-cap
@@ -44,8 +44,10 @@
   ];
 
   boot.kernel.sysctl = {
-    "vm.swappiness" = 100;
     "net.ipv4.tcp_syncookies" = true;
+    # Cap conntrack on 0.5 GiB RAM (kernel auto-sizes 3584 buckets at boot).
+    "net.netfilter.nf_conntrack_max" = 32768;
+    "net.netfilter.nf_conntrack_buckets" = 8192;
   };
 
   zramSwap = {

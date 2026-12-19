@@ -13,7 +13,6 @@
 
   # ── Sysctl ─────────────────────────────────────────────────────────────
   boot.kernel.sysctl = {
-    "vm.swappiness" = 100;
     "net.ipv4.tcp_syncookies" = true;
   };
 

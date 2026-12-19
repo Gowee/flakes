@@ -14,7 +14,6 @@
   boot.kernelParams = [ "panic=1" "sysrq=0" ];
 
   boot.kernel.sysctl = {
-    "vm.swappiness" = 100;
     "net.ipv4.tcp_syncookies" = true;
     "net.ipv4.conf.all.rp_filter" = 1;
     "net.ipv4.conf.default.rp_filter" = 1;
