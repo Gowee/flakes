@@ -58,34 +58,52 @@ let
 
       trap 'exit 0' INT TERM
 
-      live_counter() {
-        local stat="$1" base="$2" prev="$3" cur=""
+      read_delta() {
+        local stat="$1" prev="$2" cur=""
         if { read -r cur <"/sys/class/net/$IFACE/statistics/$stat"; } 2>/dev/null \
           && [[ -n "$cur" && "$cur" != *[!0-9]* ]] \
           && (( cur >= prev )); then
-          printf '%s' "$((base + cur - prev))"
+          printf '%s' "$((cur - prev))"
         else
-          printf '%s' "$base"
+          printf '0'
         fi
       }
 
       read_snapshot() {
-        local m="" mrx="" prx="" mtx="" ptx="" cap="" live_rx="" live_tx="" eff="" status=""
-        if [ ! -r "$STATE_FILE" ] || ! IFS=$'\t' read -r m mrx prx mtx ptx cap <"$STATE_FILE" 2>/dev/null; then
+        local m="" h="" phm="" hrx="" htx="" mrx="" prx="" mtx="" ptx="" cap=""
+        local drx="" dtx="" live_rx="" live_tx="" live_hrx="" live_htx="" eff="" status=""
+        if [ ! -r "$STATE_FILE" ] || ! IFS=$'\t' read -r m h phm hrx htx mrx prx mtx ptx cap <"$STATE_FILE" 2>/dev/null; then
           return 1
         fi
-        if [[ -z "$m" || ! "$mrx" =~ ^(0|[1-9][0-9]*)$ || ! "$prx" =~ ^(0|[1-9][0-9]*)$ \
+        if [[ -z "$m" || -z "$h" || ! "$phm" =~ ^(0|[1-9][0-9]*)$ \
+          || ! "$hrx" =~ ^(0|[1-9][0-9]*)$ || ! "$htx" =~ ^(0|[1-9][0-9]*)$ \
+          || ! "$mrx" =~ ^(0|[1-9][0-9]*)$ || ! "$prx" =~ ^(0|[1-9][0-9]*)$ \
           || ! "$mtx" =~ ^(0|[1-9][0-9]*)$ || ! "$ptx" =~ ^(0|[1-9][0-9]*)$ ]]; then
           return 1
         fi
 
-        live_rx=$(live_counter rx_bytes "$mrx" "$prx")
-        live_tx=$(live_counter tx_bytes "$mtx" "$ptx")
-        if [[ "$MODE" == "max" ]] && (( live_rx > live_tx )); then
-          eff="$live_rx"
-        else
-          eff="$live_tx"
-        fi
+        drx=$(read_delta rx_bytes "$prx")
+        dtx=$(read_delta tx_bytes "$ptx")
+        live_rx=$((mrx + drx))
+        live_tx=$((mtx + dtx))
+        live_hrx=$((hrx + drx))
+        live_htx=$((htx + dtx))
+
+        case "$MODE" in
+          hourly-max)
+            if (( live_hrx > live_htx )); then
+              eff=$((phm + live_hrx))
+            else
+              eff=$((phm + live_htx))
+            fi
+            ;;
+          max)
+            if (( live_rx > live_tx )); then eff="$live_rx"; else eff="$live_tx"; fi
+            ;;
+          outbound)
+            eff="$live_tx"
+            ;;
+        esac
 
         if [[ "$cap" == "1" || -e "$CAPPED_FILE" ]]; then
           status="CAPPED ($CAP_RATE)"
@@ -111,11 +129,13 @@ let
             gib = b / 1073741824.0
             pct = (b * 100.0) / (lim * 1073741824.0)
             detail = ""
-            if (mode == "max") {
+            if (mode == "hourly-max") {
+              detail = sprintf(", hourly-max, in=%.2f out=%.2f GiB", rxb / 1073741824.0, txb / 1073741824.0)
+            } else if (mode == "max") {
               detail = sprintf(", max: in=%.2f out=%.2f GiB", rxb / 1073741824.0, txb / 1073741824.0)
             }
             rate_str = ""
-            if (mode == "max") {
+            if (mode == "max" || mode == "hourly-max") {
               if (dt > 0 && prx >= 0 && rxb >= prx && ptx >= 0 && txb >= ptx) {
                 rate_str = sprintf(" | rate: in=%s out=%s", fmt_rate((rxb - prx) / dt), fmt_rate((txb - ptx) / dt))
               }
@@ -178,9 +198,13 @@ in
     };
 
     mode = lib.mkOption {
-      type = lib.types.enum [ "outbound" "max" ];
+      type = lib.types.enum [
+        "outbound"
+        "max"
+        "hourly-max"
+      ];
       default = "outbound";
-      description = "Traffic accounting mode: outbound (tx only) or max (max of monthly inbound and outbound). In max mode, inbound trips still enforce egress shaping + Gravity shutdown.";
+      description = "Traffic accounting mode: outbound (tx only), max (max of monthly inbound and outbound), or hourly-max (sum of per-hour max(rx, tx) over the month).";
     };
 
     limitGiB = lib.mkOption {
@@ -264,6 +288,7 @@ in
       services.vnstat.settings = {
         UpdateInterval = lib.mkDefault 15;
         SaveInterval = lib.mkDefault 1;
+        HourlyDays = lib.mkDefault 62;
       };
 
       systemd.services = {
