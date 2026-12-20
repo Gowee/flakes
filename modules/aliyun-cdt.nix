@@ -135,8 +135,44 @@
   modules.common.minimal = lib.mkDefault true;
   fonts.fontconfig.enable = false; # SSH UTF-8 uses glibc locales, not fontconfig
   systemd.oomd.enable = false; # rely on kernel OOM + zram on 0.5 GiB VM
+  security.sudo.enable = false;
+  services.vnstat.package = pkgs.vnstat.override { withImageOutput = false; };
   environment.systemPackages = with pkgs; [
     amp
+    zsh-completions
+  ];
+
+  # Replace fishMinimal (~78 MiB closure) with OOBE zsh (~9 MiB delta).
+  programs.fish.enable = lib.mkForce false;
+  programs.zsh = {
+    enable = true;
+    enableCompletion = true;
+    autosuggestions.enable = true;
+    syntaxHighlighting.enable = true;
+    disableCompInitDumpFile = true;
+    setOptions = [
+      "AUTO_CD"
+      "HIST_IGNORE_DUPS"
+      "HIST_IGNORE_SPACE"
+      "SHARE_HISTORY"
+    ];
+    interactiveShellInit = ''
+      zstyle ':completion:*' menu select
+      zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}'
+      autoload -Uz up-line-or-beginning-search down-line-or-beginning-search
+      zle -N up-line-or-beginning-search
+      zle -N down-line-or-beginning-search
+      [[ -n "''${terminfo[kcuu1]-}" ]] && bindkey "''${terminfo[kcuu1]}" up-line-or-beginning-search
+      [[ -n "''${terminfo[kcud1]-}" ]] && bindkey "''${terminfo[kcud1]}" down-line-or-beginning-search
+      bindkey '^[[1;5C' forward-word
+      bindkey '^[[1;5D' backward-word
+    '';
+  };
+  users.defaultUserShell = lib.mkForce pkgs.zsh;
+  users.users.root.shell = lib.mkForce pkgs.zsh;
+  # Suppress zsh-newuser-install prompt on stateless tmpfs /root.
+  systemd.tmpfiles.rules = [
+    "f /root/.zshrc 0644 root root - #"
   ];
 
   # Managed remotely via Colmena with max-jobs = 0; omit python3-heavy rebuild/installer tools.
@@ -145,12 +181,12 @@
 
   nix.settings = {
     max-jobs = 0;
-    "min-free" = 200 * 1024 * 1024;
+    "min-free" = 0;
   };
 
   nix.gc = {
     dates = lib.mkForce "daily";
-    options = lib.mkForce "--delete-older-than 3d";
+    options = lib.mkForce "-d";
   };
 
   services.journald.settings.Journal = {

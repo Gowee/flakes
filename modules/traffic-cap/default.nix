@@ -226,81 +226,87 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = config.services.vnstat.enable;
-        message = "services.traffic-cap requires services.vnstat.enable = true";
-      }
-    ];
+  config = lib.mkIf cfg.enable (
+    let
+      posixLoginBanner = lib.mkIf cfg.showOnLogin ''
+        case $- in
+          *i*)
+            if _traffic_cap_line=$(${trafficCapCli}/bin/traffic-cap 2>/dev/null) && [ -n "$_traffic_cap_line" ]; then
+              printf '[traffic-cap] %s\n' "$_traffic_cap_line"
+            fi
+            unset _traffic_cap_line
+            ;;
+        esac
+      '';
+    in
+    {
+      assertions = [
+        {
+          assertion = config.services.vnstat.enable;
+          message = "services.traffic-cap requires services.vnstat.enable = true";
+        }
+      ];
 
-    boot.kernelModules = [ "sch_tbf" ];
+      boot.kernelModules = [ "sch_tbf" ];
 
-    environment.systemPackages = [ trafficCapCli ];
+      environment.systemPackages = [ trafficCapCli ];
 
-    programs.fish.loginShellInit = lib.mkIf cfg.showOnLogin ''
-      if status is-interactive
-        set -l _traffic_cap_line (${trafficCapCli}/bin/traffic-cap 2>/dev/null); and test -n "$_traffic_cap_line"; and printf '[traffic-cap] %s\n' "$_traffic_cap_line"
-        true
-      end
-    '';
+      programs.fish.loginShellInit = lib.mkIf cfg.showOnLogin ''
+        if status is-interactive
+          set -l _traffic_cap_line (${trafficCapCli}/bin/traffic-cap 2>/dev/null); and test -n "$_traffic_cap_line"; and printf '[traffic-cap] %s\n' "$_traffic_cap_line"
+          true
+        end
+      '';
 
-    programs.bash.loginShellInit = lib.mkIf cfg.showOnLogin ''
-      case $- in
-        *i*)
-          if _traffic_cap_line=$(${trafficCapCli}/bin/traffic-cap 2>/dev/null) && [ -n "$_traffic_cap_line" ]; then
-            printf '[traffic-cap] %s\n' "$_traffic_cap_line"
-          fi
-          unset _traffic_cap_line
-          ;;
-      esac
-    '';
+      programs.bash.loginShellInit = posixLoginBanner;
+      programs.zsh.loginShellInit = posixLoginBanner;
 
-    services.vnstat.settings = {
-      UpdateInterval = lib.mkDefault 15;
-      SaveInterval = lib.mkDefault 1;
-    };
-
-    systemd.services = {
-      traffic-cap = {
-        description = "Traffic Cap";
-        after = [ "vnstat.service" ifaceDevice ];
-        wants = [ "vnstat.service" ];
-        bindsTo = [ ifaceDevice ];
-        wantedBy = [ "multi-user.target" ];
-        path = with pkgs; [
-          coreutils
-          iproute2
-          jq
-          vnstat
-        ];
-        environment = {
-          TRAFFIC_CAP_IFACE = cfg.interface;
-          TRAFFIC_CAP_MODE = cfg.mode;
-          TRAFFIC_CAP_LIMIT_GIB = toString cfg.limitGiB;
-          TRAFFIC_CAP_RATE = cfg.rate;
-          TRAFFIC_CAP_BURST = cfg.burst;
-          TRAFFIC_CAP_LATENCY = cfg.latency;
-          TRAFFIC_CAP_INTERVAL = toString cfg.intervalSeconds;
-          TRAFFIC_CAP_MANAGE_GRAVITY = if cfg.manageGravity then "1" else "0";
-        };
-        serviceConfig = {
-          Type = "simple";
-          ExecStart = "${pkgs.bash}/bin/bash ${./traffic-cap.sh}";
-          RuntimeDirectory = "traffic-cap";
-          RuntimeDirectoryPreserve = "restart";
-          SyslogIdentifier = "traffic-cap";
-          MemoryMax = "32M";
-          OOMScoreAdjust = -500;
-          Restart = "always";
-          RestartSec = "5s";
-        };
+      services.vnstat.settings = {
+        UpdateInterval = lib.mkDefault 15;
+        SaveInterval = lib.mkDefault 1;
       };
-    } // lib.optionalAttrs cfg.manageGravity {
-      bird.unitConfig.ConditionPathExists = "!/run/traffic-cap/capped";
-      gravity-ipsec.unitConfig.ConditionPathExists = "!/run/traffic-cap/capped";
-      strongswan-swanctl.unitConfig.ConditionPathExists = "!/run/traffic-cap/capped";
-      gravity-registry.unitConfig.ConditionPathExists = "!/run/traffic-cap/capped";
-    };
-  };
+
+      systemd.services = {
+        traffic-cap = {
+          description = "Traffic Cap";
+          after = [ "vnstat.service" ifaceDevice ];
+          wants = [ "vnstat.service" ];
+          bindsTo = [ ifaceDevice ];
+          wantedBy = [ "multi-user.target" ];
+          path = [
+            pkgs.coreutils
+            pkgs.iproute2
+            pkgs.jq
+            config.services.vnstat.package
+          ];
+          environment = {
+            TRAFFIC_CAP_IFACE = cfg.interface;
+            TRAFFIC_CAP_MODE = cfg.mode;
+            TRAFFIC_CAP_LIMIT_GIB = toString cfg.limitGiB;
+            TRAFFIC_CAP_RATE = cfg.rate;
+            TRAFFIC_CAP_BURST = cfg.burst;
+            TRAFFIC_CAP_LATENCY = cfg.latency;
+            TRAFFIC_CAP_INTERVAL = toString cfg.intervalSeconds;
+            TRAFFIC_CAP_MANAGE_GRAVITY = if cfg.manageGravity then "1" else "0";
+          };
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${pkgs.bash}/bin/bash ${./traffic-cap.sh}";
+            RuntimeDirectory = "traffic-cap";
+            RuntimeDirectoryPreserve = "restart";
+            SyslogIdentifier = "traffic-cap";
+            MemoryMax = "32M";
+            OOMScoreAdjust = -500;
+            Restart = "always";
+            RestartSec = "5s";
+          };
+        };
+      } // lib.optionalAttrs cfg.manageGravity {
+        bird.unitConfig.ConditionPathExists = "!/run/traffic-cap/capped";
+        gravity-ipsec.unitConfig.ConditionPathExists = "!/run/traffic-cap/capped";
+        strongswan-swanctl.unitConfig.ConditionPathExists = "!/run/traffic-cap/capped";
+        gravity-registry.unitConfig.ConditionPathExists = "!/run/traffic-cap/capped";
+      };
+    }
+  );
 }
