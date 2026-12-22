@@ -46,7 +46,7 @@
       #   - Cross-service URLs (keywa, hysteria, etc.)
       infraDomain = "rua.st";
 
-      hostNames = [ "nah0" "nah1" "tyo2" "nium0" "tyo3" "tyo4" "tyo5" "tyo6" /* "fra0" "bud0" "svr1" */ ];
+      hostNames = [ "nah0" "nah1" "tyo2" "nium0" "tyo3" "tyo4" "tyo5" "tyo6" "pi0" /* "fra0" "bud0" "svr1" */ ];
       luksHosts = [ "tyo2" /* "fra0" */ ];
 
       # ── Colmena 0.5 hive (colmenaHive = colmena.lib.makeHive { ... }) ─────
@@ -65,6 +65,11 @@
             nixpkgs = import nixpkgs {
               system = "x86_64-linux";
             };
+            nodeNixpkgs = {
+              pi0 = import nixpkgs {
+                system = "aarch64-linux";
+              };
+            };
             specialArgs = {
               inherit inputs;
               inherit self;
@@ -74,7 +79,7 @@
         } // nixpkgs.lib.genAttrs hostNames (name: { ... }: {
           deployment =
             {
-              targetHost = "${name}.${infraDomain}";
+              targetHost = nixpkgs.lib.mkDefault "${name}.${infraDomain}";
               keys."sops.key" = {
                 keyCommand = [ "sh" "-c" "cat $HOME/.config/sops/age/${name}-key.txt || cat $HOME/.config/sops/age/keys.txt" ];
                 destDir = builtins.dirOf self.colmenaHive.nodes.${name}.config.sops.age.keyFile;

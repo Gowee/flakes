@@ -10,6 +10,7 @@ keys:
   - &tyo6 age1azr0sk4vlusyul7c9cd3ds4sgw3e66pyhua56wac9l27gkc3avcswvejes
   - &fra0 age1yc4x9hn4f86lagcgvqu5h4aavm50w7sdfmhsv3nk7t5te9zwjczswd2y47
   - &nah1 age1qxwfhlv7uuwx9mnf7ye3lly4tgk7qy5m3dml3xs0lxnfe0c2u3nqap2sev
+  - &pi0 age1c8e5vjpfv4nmfdhvdvldsy7m2p8200q9ahfm7fz2hamfvrqvmepqtmhw0m
 
 creation_rules:
   - path_regex: hosts/svr1/.*
@@ -37,6 +38,21 @@ creation_rules:
       - *nium0
       - *fra0
       - *nah1
+  - path_regex: modules/beszel/.*
+    key_groups:
+    - age:
+      - *primary
+      - *svr1
+      - *tyo2
+      - *nah0
+      - *nium0
+      - *tyo3
+      - *tyo4
+      - *tyo5
+      - *tyo6
+      - *fra0
+      - *nah1
+      - *pi0
   - path_regex: modules/.*
     key_groups:
     - age:
@@ -86,3 +102,8 @@ creation_rules:
     - age:
       - *primary
       - *nah1
+  - path_regex: hosts/pi0/.*
+    key_groups:
+    - age:
+      - *primary
+      - *pi0
