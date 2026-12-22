@@ -1,6 +1,6 @@
 # Agent Guide — Flakes Workspace
 
-Multi-host NixOS configuration using **Nix Flakes**, **Colmena**, **sops-nix**, **disko**, and **impermanence** (`tyo2`, `tyo3`, `tyo4`, `tyo5`, `tyo6`). Deployed to VPS hosts under the `rua.st` domain.
+Multi-host NixOS configuration using **Nix Flakes**, **Colmena**, **sops-nix**, **disko**, and **impermanence** (`tyo2`, `tyo3`, `tyo4`, `tyo5`, `tyo6`, `pi0`). Deployed to VPS hosts under the `rua.st` domain plus local `pi0.lan`.
 
 ## Hosts
 
@@ -8,12 +8,13 @@ Multi-host NixOS configuration using **Nix Flakes**, **Colmena**, **sops-nix**, 
 |---|---|---|
 | `nah0` | Active | Taipei TZ, gateway, Beszel hub, `telegram-user-tracker` |
 | `nah1` | Active | Shanghai TZ, gravity exit |
-| `tyo2` | Active | Tokyo, **impermanence (`@tmp`) + keywa-pin + dedicated IPSec key** |
+| `tyo2` | Active | Tokyo, **impermanence (`tmpfs /`) + keywa-pin + dedicated IPSec key** |
 | `nium0` | Active | `keywa-sops` (`aliyun` CLI host) |
 | `tyo3` | Active | Aliyun CDT Tokyo (`modules/aliyun-cdt.nix`, impermanence `tmpfs /`) |
 | `tyo4` | Active | Aliyun CDT Tokyo (`modules/aliyun-cdt.nix`, impermanence `tmpfs /`) |
 | `tyo5` | Active | Aliyun CDT Tokyo (`modules/aliyun-cdt.nix`, impermanence `tmpfs /`) |
 | `tyo6` | Active | Aliyun CDT Tokyo (`modules/aliyun-cdt.nix`, impermanence `tmpfs /`) |
+| `pi0` | Active | Local Raspberry Pi 3B (`aarch64-linux`, `pi0.lan`, impermanence `tmpfs /`, `beszel` only, no `gravity`) |
 | `svr1`, `fra0`, `bud0` | Disabled | Commented out in `flake.nix`, dirs retained |
 
 Hostname → targetHost: `${name}.${infraDomain}` where `infraDomain = "rua.st"` (single source of truth in `flake.nix`).
@@ -50,7 +51,7 @@ Colmena `keys."sops.key".keyCommand` prefers per-host age keys (`$HOME/.config/s
 
 ## Secrets — sops with per-host keys
 
-`.sops.yaml` declares `*primary` plus per-host age anchors (`*svr1`, `*tyo2`, `*nah0`, `*nium0`, `*tyo3`, `*tyo4`, `*tyo5`, `*tyo6`, `*fra0`, `*nah1`) and `creation_rules`:
+`.sops.yaml` declares `*primary` plus per-host age anchors (`*svr1`, `*tyo2`, `*nah0`, `*nium0`, `*tyo3`, `*tyo4`, `*tyo5`, `*tyo6`, `*fra0`, `*nah1`, `*pi0`) and `creation_rules`:
 
 | Path | Decryptable by |
 |---|---|
@@ -74,10 +75,10 @@ Add new modules here so they're importable as `self.nixosModules.<name>` from a 
 
 ## tyo2-specific quirks
 
-tyo2 is the only host running **keywa-pin** (and btrfs `@tmp` rollback impermanence; `tyo3`/`tyo4`/`tyo5`/`tyo6` use `tmpfs /` impermanence via `modules/aliyun-cdt.nix`).
+tyo2 is the only host running **keywa-pin** (and `tmpfs /` impermanence with btrfs `@nix`/`@persist` inside LUKS, matching `tyo3`–`tyo6`'s `tmpfs /` layout via `modules/aliyun-cdt.nix`).
 
 - **Initrd networking (keywa-pin).** `initrdAddress`/`initrdGateway`/`initrdInterface` configure `eth0` in initrd to fetch the LUKS key. After `pivot_root`, the kernel keeps this state. This is load-bearing for LUKS unlock — do not strip it.
-- **Impermanence.** Root is btrfs subvolume `@tmp` (rolled back every boot). Only `/persist` survives. Bind-mounted from `/persist`: `/var/lib/gravity`, `/var/lib/vnstat`, `/var/lib/nixos`, `/var/log/journal`. Plus files `/etc/machine-id`, `/var/lib/sops.key`, `/etc/ssh/ssh_host_{rsa,ed25519}_key`. `/persist` itself is `neededForBoot = true` (set manually in `hardware-configuration.nix`; disko doesn't expose it on btrfs subvolumes).
+- **Impermanence.** Root is `tmpfs` (`512M`, `nodev,nosuid`), backed by LUKS btrfs subvolumes `/@nix` and `/@persist`. Only `/persist` survives. Bind-mounted from `/persist`: `/var/lib/gravity`, `/var/lib/vnstat`, `/var/lib/nixos`, `/var/log/journal`. Plus files `/etc/machine-id`, `/var/lib/sops.key`, `/etc/ssh/ssh_host_{rsa,ed25519}_key`. `/persist` itself is `neededForBoot = true` (set manually in `hardware-configuration.nix`; disko doesn't expose it on btrfs subvolumes).
 
 ## Boot-time ordering: gating services on netdevs
 
@@ -207,7 +208,7 @@ Comment out the host name in the `hostNames` list in `flake.nix`. Do not delete 
 ## Engineering standards
 
 - **Commits.** Conventional Commits (`feat:`, `fix:`, `refactor:`, `chore:`, `docs:`). Subject ≤50 chars. Multi-paragraph body only when the why isn't obvious.
-- **AI co-authorship.** When a commit's content was drafted or substantially edited with AI assistance, append `Co-authored-by: opencode <noreply@opencode.ai>` to the message body before pushing.
+- **AI attribution.** When a commit's content was drafted, edited, or reviewed with AI assistance, attribute only the clear human-readable model name (e.g., `Assisted-by: Gemini Helium`, `Reviewed-by: DeepSeek V4.1 Flash`) in the commit trailers. Do not attribute harnesses/tools (like `opencode`, `Antigravity`) or internal provider/routing prefixes.
 - **Formatting.** `nix run nixpkgs#nixpkgs-fmt -- .` before committing.
 - **Validation.** Run `nix eval` on changed systemd/services attrs to confirm the rendered unit is what you expect:
   ```bash
@@ -274,6 +275,13 @@ ssh -t root@nah0.rua.st '
 # Wait for "Tracker is checking", Ctrl+C, then:
 ssh root@nah0.rua.st 'systemctl start telegram-user-tracker.service'
 ```
+
+### Stale-IP `CONNECTING` IKE_SAs (`prune-stale-sas.sh`)
+
+- `ranet` resolves peer hostnames itself via `to_socket_addrs()` and pushes literal IPs to `charon` via VICI `load-conn`, while hardcoding `keyingtries: 0` (infinite retries). Once an `IKE_SA` enters `CONNECTING`, `charon` keeps retrying its originally bound IP forever even after a dynamic-IP peer redials (e.g. `radish`).
+- `modules/gravity/prune-stale-sas.sh` compares each active initiator (`_i*`) `CONNECTING` SA's remote IP against the literal IPs currently loaded in `swanctl --list-conns` and force-terminates drifted ones (`timeout 3 swanctl --terminate --force --ike-id`).
+- **Reload order is load-bearing:** `systemd.services.gravity-ipsec` `reload` must stay **`ranet up` → `prune-stale-sas.sh` → conditional second `ranet up` (only if ≥1 SA was pruned)**. Do not move pruning before the first `ranet up`, or it compares against the previous 15-minute cycle's IPs.
+- Safe dry-run check: `bash modules/gravity/prune-stale-sas.sh --dry-run`.
 
 ### Force-push safety
 
