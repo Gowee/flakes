@@ -113,6 +113,12 @@ while read -r ifname nh cost; do
   peer=$(awk -v i="$ifname" '$1==i {$1=""; sub(/^ /,""); print; exit}' "$TMP_MAP")
   [ -z "$peer" ] && peer="unknown"
 
+  # Skip interfaces that disappeared after the initial birdc snapshot
+  if ! ip link show dev "$ifname" >/dev/null 2>&1; then
+    printf "%-14s %-34s %-6s %-6s %-10s %s\n" "$ifname" "$peer" "$cost" "-" "SKIP" "interface disappeared"
+    continue
+  fi
+
   if [ "$ALL_LINKS" -eq 0 ]; then
     case "$seen" in
       *"|$peer|"*) continue ;;
@@ -132,6 +138,7 @@ while read -r ifname nh cost; do
   self_via_p=$(awk -v i="$ifname" -v p="$SELF_PFX" '$1==p && $0 ~ i {for(k=1;k<=NF;k++) if($k==i){print $(k+1); exit}}' "$TMP_BR")
   tested=0
   passed=0
+  gone=0
   detail=""
 
   while read -r cip cpfx; do
@@ -143,8 +150,17 @@ while read -r ifname nh cost; do
       continue
     fi
 
+    if ! route_err=$(ip -6 route replace "$cip/128" via "$nh" dev "$ifname" table "$TABLE" 2>&1); then
+      if ! ip link show dev "$ifname" >/dev/null 2>&1; then
+        gone=1
+        detail="interface disappeared"
+        break
+      fi
+      echo "WARN: route replace failed on $ifname for $cip: $route_err" >&2
+      detail="$detail $cip:ROUTE_ERR"
+      continue
+    fi
     echo "$cip" > "$TMP_ROUTES"
-    ip -6 route replace "$cip/128" via "$nh" dev "$ifname" table "$TABLE"
     tested=$((tested + 1))
     # shellcheck disable=SC2086
     if $VRF_EXEC ping -6 -c 2 -W 1 $PING_SRC "$cip" >/dev/null 2>&1; then
@@ -160,7 +176,7 @@ while read -r ifname nh cost; do
     [ "$tested" -ge 2 ] && break
   done < "$TMP_CANARIES"
 
-  if [ "$tested" -eq 0 ]; then
+  if [ "$gone" -eq 1 ] || [ "$tested" -eq 0 ]; then
     status="SKIP"
   elif [ "$passed" -gt 0 ]; then
     status="OK"
