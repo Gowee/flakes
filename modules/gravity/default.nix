@@ -822,9 +822,19 @@ in
           path = [
             inputs.ranet-ipsec.packages.${pkgs.stdenv.hostPlatform.system}.default
             pkgs.iproute2
+            config.services.strongswan-swanctl.package
+            pkgs.gawk
+            pkgs.coreutils
           ];
           script = "${command} up";
-          reload = "${command} up";
+          reload = ''
+            ${command} up
+            pruned="$(${pkgs.runtimeShell} ${./prune-stale-sas.sh} || true)"
+            if [ -n "$pruned" ]; then
+              printf '%s\n' "$pruned"
+              ${command} up
+            fi
+          '';
           preStop = "${command} down";
           serviceConfig = {
             Type = "oneshot";
