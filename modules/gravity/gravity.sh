@@ -18,6 +18,8 @@ SRV6_ENABLED="${GRAVITY_SRV6_ENABLED:-0}"
 SRV6_PREFIX="${GRAVITY_SRV6_PREFIX:-}"
 DIVI_ENABLED="${GRAVITY_DIVI_ENABLED:-0}"
 DIVI_PREFIX="${GRAVITY_DIVI_PREFIX:-}"
+ANYCAST_PLAT_ENABLED="${GRAVITY_ANYCAST_PLAT_ENABLED:-0}"
+ANYCAST_PLAT_PREFIX="${GRAVITY_ANYCAST_PLAT_PREFIX:-}"
 RELOAD_ENABLED="${GRAVITY_RELOAD_ENABLED:-0}"
 RANET_ENABLED="${GRAVITY_RANET_ENABLED:-0}"
 BLACKHOLE_TIMER="${GRAVITY_BLACKHOLE_TIMER:-0}"
@@ -320,6 +322,7 @@ collect_units() {
   [[ "$BIRD_ENABLED" == "1" ]] && units+=("bird.service")
   [[ "$SRV6_ENABLED" == "1" ]] && units+=("gravity-srv6.service")
   [[ "$DIVI_ENABLED" == "1" ]] && units+=("tayga@divi.service" "tayga@nat64.service")
+  [[ "$ANYCAST_PLAT_ENABLED" == "1" ]] && units+=("tayga@plat.service")
   [[ "$RELOAD_ENABLED" == "1" ]] && units+=("gravity-registry.timer" "gravity-registry.service")
   [[ "$BLACKHOLE_TIMER" == "1" ]] && units+=("gravity-blackhole-check.timer" "gravity-blackhole-check.service")
 
@@ -821,7 +824,7 @@ run_passive_diag() {
 
   # 5. Core VRF and TUN devices
   local dev_bad=""
-  dev_bad=$(jq -r --arg tbl "$TABLE" --arg sful "$STATEFUL_TABLE" --arg sles "$STATELES_TABLE" --arg divi "$DIVI_ENABLED" '
+  dev_bad=$(jq -r --arg tbl "$TABLE" --arg sful "$STATEFUL_TABLE" --arg sles "$STATELES_TABLE" --arg divi "$DIVI_ENABLED" --arg plat "$ANYCAST_PLAT_ENABLED" '
     def find($n): [.[] | select(.ifname == $n)] | .[0];
     def is_up: ((.flags // []) | index("UP")) != null;
     [
@@ -853,11 +856,19 @@ run_passive_diag() {
           elif ($n | is_up | not) then "nat64:DOWN"
           elif $n.mtu != 1380 then "nat64:mtu=" + ($n.mtu | tostring)
           else empty end)
+      else empty end),
+      (if $plat == "1" then
+        (find("plat") as $p |
+          if $p == null then "plat:missing"
+          elif ($p | is_up | not) then "plat:DOWN"
+          elif $p.mtu != 1380 then "plat:mtu=" + ($p.mtu | tostring)
+          else empty end)
       else empty end)
     ] | join(", ")
   ' <<<"$LINKS_JSON" 2>/dev/null || echo "jq-error")
   local divi_str=""
   [[ "$DIVI_ENABLED" == "1" ]] && divi_str=", divi, nat64"
+  [[ "$ANYCAST_PLAT_ENABLED" == "1" ]] && divi_str+=", plat"
   if [[ -n "$dev_bad" ]]; then
     add_diag "FAIL" "core-devices" "$dev_bad"
   else
@@ -1337,8 +1348,9 @@ render_status() {
 
   printf '%sGravity Overlay Status%s  [%s]\n' "$C_BOLD" "$C_RESET" "$health_badge"
   printf '  Host:      %s  (org=%s, cn=%s, mesh=%s)\n' "$HOST" "${ORG:--}" "$CN" "$mesh_disp"
-  printf '  Prefixes:  bird=%s  srv6=%s  divi=%s\n' \
-    "${BIRD_PREFIX:--}" "${SRV6_PREFIX:+${SRV6_PREFIX}6::/64}" "${DIVI_PREFIX:--}"
+  printf '  Prefixes:  bird=%s  srv6=%s  divi=%s%s\n' \
+    "${BIRD_PREFIX:--}" "${SRV6_PREFIX:+${SRV6_PREFIX}6::/64}" "${DIVI_PREFIX:--}" \
+    "${ANYCAST_PLAT_PREFIX:+  plat=${ANYCAST_PLAT_PREFIX}}"
   printf '  Services:  %d/%d healthy%s%s\n' \
     "$UNITS_OK" "$UNITS_TOTAL" \
     "$cap_tag" \

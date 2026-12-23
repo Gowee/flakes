@@ -10,6 +10,7 @@ let
   cfg = config.services.gravity;
   stateful = config.systemd.network.netdevs.stateful.vrfConfig.Table;
   stateles = config.systemd.network.netdevs.stateles.vrfConfig.Table;
+  hasAnycastPlat = cfg.divi.enable && cfg.divi.anycastPrefix != null;
 
   gravityCli = pkgs.writeShellApplication {
     name = "gravity";
@@ -163,6 +164,26 @@ in
         type = types.listOf types.str;
         description = "list of addresses allowed to use divi";
       };
+      anycastPrefix = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "optional anycast prefix served by an additional tayga@plat instance";
+      };
+      anycastMetric = mkOption {
+        type = types.nullOr (types.ints.between 0 60000);
+        default = null;
+        description = "base babel_metric advertised for anycastPrefix (higher = lower priority; capped at 60000 to avoid BABEL_INFINITY saturation)";
+      };
+      anycastDynamicPool = mkOption {
+        type = types.str;
+        default = "10.202.0.0/16";
+        description = "prefix for dynamic assignment on the anycast plat tayga instance";
+      };
+      anycastIpv4Addr = mkOption {
+        type = types.str;
+        default = "10.202.0.1";
+        description = "ipv4 address for the anycast plat tayga instance";
+      };
     };
     srv6 = {
       enable = mkEnableOption "sample srv6 configuration";
@@ -180,6 +201,17 @@ in
 
   config = mkIf cfg.enable (mkMerge [
     ({
+      assertions = [
+        {
+          assertion = cfg.divi.anycastPrefix == null || (cfg.divi.enable && cfg.bird.enable);
+          message = "services.gravity.divi.anycastPrefix requires services.gravity.divi.enable and services.gravity.bird.enable.";
+        }
+        {
+          assertion = cfg.divi.anycastPrefix == null || cfg.divi.anycastMetric != null;
+          message = "services.gravity.divi.anycastMetric must be set explicitly when services.gravity.divi.anycastPrefix is configured.";
+        }
+      ];
+
       environment.systemPackages = [ gravityCli ];
 
       boot.kernelModules = [
@@ -428,7 +460,11 @@ in
           protocol kernel {
             kernel table ${toString cfg.table};
             ipv6 sadr {
-              export all;
+              # Under RA_OPTIMAL, plat_anycast (static pref 200) beats learned Babel
+              # routes (pref 130) in sadr6; excluding it here keeps local delivery on
+              # systemd-networkd's `dev plat` route and stops Tokyo nodes from
+              # re-advertising each other's lower anycast metric.
+              export ${if hasAnycastPlat then ''where proto != "plat_anycast"'' else "all"};
               import none;
             };
           }
@@ -440,10 +476,26 @@ in
               route ::/0 from 2a0c:b641:69c::/48 via "stateles";
             ''}
           }
+          ${optionalString hasAnycastPlat ''
+            protocol static plat_anycast {
+              ipv6 sadr;
+              route ${cfg.divi.anycastPrefix} from ::/0 unreachable;
+            }
+          ''}
           protocol babel {
             vrf "gravity";
             ipv6 sadr {
-              export all;
+              ${if hasAnycastPlat then ''
+                export filter {
+                  if proto = "plat_anycast" then {
+                    babel_metric = ${toString cfg.divi.anycastMetric};
+                    accept;
+                  }
+                  accept;
+                };
+              '' else ''
+                export all;
+              ''}
               import all;
             };
             randomize router id;
@@ -519,7 +571,7 @@ in
         tunNames = [
           "nat64"
           "divi"
-        ];
+        ] ++ lib.optional hasAnycastPlat "plat";
         mkTaygaService = name: {
           overrideStrategy = "asDropin";
           after = [ "sys-subsystem-net-devices-${name}.device" ];
@@ -569,36 +621,54 @@ in
             tunNames
         );
 
-        systemd.network.networks.nat64 = {
-          name = "nat64";
-          routes = [
-            {
-              Destination = "64:ff9b::/96";
-              Table = stateful;
-            }
-            { Destination = "10.201.0.0/16"; }
-          ];
-          networkConfig.LinkLocalAddressing = false;
-          linkConfig = {
-            RequiredForOnline = false;
-            MTUBytes = tunMtu;
+        systemd.network.networks = {
+          nat64 = {
+            name = "nat64";
+            routes = [
+              {
+                Destination = "64:ff9b::/96";
+                Table = stateful;
+              }
+              { Destination = "10.201.0.0/16"; }
+            ];
+            networkConfig.LinkLocalAddressing = false;
+            linkConfig = {
+              RequiredForOnline = false;
+              MTUBytes = tunMtu;
+            };
           };
-        };
 
-        systemd.network.networks.divi = {
-          name = "divi";
-          linkConfig = {
-            MTUBytes = tunMtu;
-            RequiredForOnline = false;
+          divi = {
+            name = "divi";
+            linkConfig = {
+              MTUBytes = tunMtu;
+              RequiredForOnline = false;
+            };
+            routes = [
+              {
+                Destination = cfg.divi.prefix;
+                Table = cfg.table;
+              }
+              { Destination = cfg.divi.dynamic-pool; }
+            ];
+            networkConfig.LinkLocalAddressing = false;
           };
-          routes = [
-            {
-              Destination = cfg.divi.prefix;
-              Table = cfg.table;
-            }
-            { Destination = cfg.divi.dynamic-pool; }
-          ];
-          networkConfig.LinkLocalAddressing = false;
+        } // lib.optionalAttrs hasAnycastPlat {
+          plat = {
+            name = "plat";
+            linkConfig = {
+              MTUBytes = tunMtu;
+              RequiredForOnline = false;
+            };
+            routes = [
+              {
+                Destination = cfg.divi.anycastPrefix;
+                Table = cfg.table;
+              }
+              { Destination = cfg.divi.anycastDynamicPool; }
+            ];
+            networkConfig.LinkLocalAddressing = false;
+          };
         };
 
         systemd.packages = [ pkgs.tayga ];
@@ -606,22 +676,33 @@ in
         systemd.services = {
           "tayga@nat64" = mkTaygaService "nat64";
           "tayga@divi" = mkTaygaService "divi";
+        } // lib.optionalAttrs hasAnycastPlat {
+          "tayga@plat" = mkTaygaService "plat";
         };
 
-        environment.etc."tayga/nat64.conf".text = ''
-          tun-device nat64
-          ipv4-addr 10.201.0.1
-          ipv6-addr fc00::
-          prefix 64:ff9b::/96
-          dynamic-pool 10.201.0.0/16
-        '';
+        environment.etc = {
+          "tayga/nat64.conf".text = ''
+            tun-device nat64
+            ipv4-addr 10.201.0.1
+            ipv6-addr fc00::
+            prefix 64:ff9b::/96
+            dynamic-pool 10.201.0.0/16
+          '';
 
-        environment.etc."tayga/divi.conf".text = ''
-          tun-device divi
-          ipv4-addr 10.200.0.1
-          prefix ${cfg.divi.prefix}
-          dynamic-pool ${cfg.divi.dynamic-pool}
-        '';
+          "tayga/divi.conf".text = ''
+            tun-device divi
+            ipv4-addr 10.200.0.1
+            prefix ${cfg.divi.prefix}
+            dynamic-pool ${cfg.divi.dynamic-pool}
+          '';
+        } // lib.optionalAttrs hasAnycastPlat {
+          "tayga/plat.conf".text = ''
+            tun-device plat
+            ipv4-addr ${cfg.divi.anycastIpv4Addr}
+            prefix ${cfg.divi.anycastPrefix}
+            dynamic-pool ${cfg.divi.anycastDynamicPool}
+          '';
+        };
 
         networking.nftables = {
           enable = true;
@@ -646,7 +727,7 @@ in
                 }
                 chain forward {
                   type filter hook forward priority 0;
-                  oifname "divi" ip6 saddr != { ${lib.concatStringsSep ", " cfg.divi.allow} } reject
+                  oifname ${if hasAnycastPlat then ''{ "divi", "plat" }'' else ''"divi"''} ip6 saddr != { ${lib.concatStringsSep ", " cfg.divi.allow} } reject
                 }
               '';
             };
