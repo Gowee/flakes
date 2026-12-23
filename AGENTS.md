@@ -254,7 +254,7 @@ If `mtr` shows normal RTT to the exit host's Gravity hop (`<100 ms`) then jumps 
 
 All Tokyo nodes (`tyo3=0`, `tyo4=256`, `tyo5=512`, `tyo6=768`, `tyo2=1024`) announce `2a0c:b641:69c:fb44:a:4::/96` via `tayga@plat` (`10.202.0.0/16`) and `protocol static plat_anycast` (excluded from `protocol kernel` under `RA_OPTIMAL`, so local delivery stays on networkd's `dev plat` route). Base `anycastMetric` values are spaced by `256` to avoid routes oscillating between co-located nodes (BIRD's `babel_select_route()` has zero hysteresis, and each node masquerades out its own public IPv4, so any forward-path switch resets active TCP flows).
 
-**Known issue (accepted as-is for now):** When the active higher-priority node shuts down (e.g. Aliyun `StopCharging` ACPI stop), dead lower-metric routes can linger across the ~150-peer Gravity mesh for **~25–90 s** (worst case **~280 s** = `3.5 × 80 s` `update_interval`), temporarily masking live backup nodes (`tyo6`/`tyo2`) and occasionally hitting transient `Time exceeded: Hop limit` or `No route`.
+**Known issue (accepted as-is for now):** When the active higher-priority node shuts down (e.g. Aliyun `StopCharging` ACPI stop), dead lower-metric routes can linger across the ~150-peer Gravity mesh for **~25–90 s** (worst case **~280 s** = `3.5 × 80 s` `update_interval`), temporarily masking live backup nodes (`tyo6`/`tyo2`) and occasionally causing transient routing loops (`Time exceeded: Hop limit`) or `No route`.
 
 - **Why (standard RFC 8966 / BIRD behavior, not a config bug):**
   - Retractions (`metric = 65535`, including `birdc down`'s wildcard retraction + `10 ms` Hello) are strictly **per-neighbor**; `router-id` and `seqno` are ignored on `65535` (RFC 8966 §4.6.9).
