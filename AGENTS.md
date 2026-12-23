@@ -248,7 +248,27 @@ If `mtr` shows normal RTT to the exit host's Gravity hop (`<100 ms`) then jumps 
    **Suspected cause (unconfirmed upstream):** Linux `CONFIG_IPV6_SUBTREES` docs warn against mixing `from <prefix>` (SADR) and non-SADR routes in the same table (`table main` mixes `2a0c:b641:69c::/48 from 2a0c:b641:69c::/48 dev gravity`, `<host-prefix>::/60 dev gravity`, and `default nhid ... dev eth0`). In-place `systemd-networkd` updates appear to leave the live `fib6` subtree unreachable to lookups even while `ip -6 route show` still prints the entry.
 3. Recovery & prevention:
    - Prefer `colmena apply --reboot` whenever `gravity.network` changes. Rebooting clears the stale live FIB/SADR state reliably.
-   - Untested in-place workaround to try before rebooting: explicitly delete the SADR subtree node with `from` (`ip -6 route del 2a0c:b641:69c::/48 from 2a0c:b641:69c::/48 dev gravity metric 1024`), run `networkctl reconfigure gravity`, and re-verify `fibmatch`.
+   - In-place workaround (confirmed on `tyo2`, `tyo4`, `tyo5`, `tyo6`, 2026-12-23, avoiding reboot on `keywa-pin` hosts): explicitly delete the SADR subtree node with `from` (`ip -6 route del 2a0c:b641:69c::/48 from 2a0c:b641:69c::/48 dev gravity metric 1024`), run `networkctl reconfigure gravity`, and re-verify `fibmatch`.
+
+### Anycast PLAT shutdown & stale Babel routes (`2a0c:b641:69c:fb44:a:4::/96`)
+
+All Tokyo nodes (`tyo3=0`, `tyo4=256`, `tyo5=512`, `tyo6=768`, `tyo2=1024`) announce `2a0c:b641:69c:fb44:a:4::/96` via `tayga@plat` (`10.202.0.0/16`) and `protocol static plat_anycast` (excluded from `protocol kernel` under `RA_OPTIMAL`, so local delivery stays on networkd's `dev plat` route). Base `anycastMetric` values are spaced by `256` to avoid routes oscillating between co-located nodes (BIRD's `babel_select_route()` has zero hysteresis, and each node masquerades out its own public IPv4, so any forward-path switch resets active TCP flows).
+
+**Known issue (accepted as-is for now):** When the active higher-priority node shuts down (e.g. Aliyun `StopCharging` ACPI stop), dead lower-metric routes can linger across the ~150-peer Gravity mesh for **~25–90 s** (worst case **~280 s** = `3.5 × 80 s` `update_interval`), temporarily masking live backup nodes (`tyo6`/`tyo2`) and occasionally hitting transient `Time exceeded: Hop limit` or `No route`.
+
+- **Why (standard RFC 8966 / BIRD behavior, not a config bug):**
+  - Retractions (`metric = 65535`, including `birdc down`'s wildcard retraction + `10 ms` Hello) are strictly **per-neighbor**; `router-id` and `seqno` are ignored on `65535` (RFC 8966 §4.6.9).
+  - BIRD sends only **1** shutdown UDP packet per interface with no retry/`ACK_REQ`, and RFC 8966 §3.8.2.2 `seqno` requests for unfeasible updates are intentionally **one-off, non-retransmitted** unicast packets.
+  - Per RFC 8966 §3.5.3 (`babel.c:1421-1425`), BIRD ignores unfeasible higher-metric updates to its selected best route without refreshing `r->expires`, falling back to `280 s` expiry.
+  - Per RFC 8966 §3.8.1.2 (`babel.c:1530-1535`), once a switched relay holds a different `router-id` (e.g. `tyo6`), it answers `seqno` requests for `tyo4` with `tyo6` instead of forwarding them to `tyo4`.
+- **Verified live (2026-12-23):**
+  - `tyo4`/`tyo5` stop → `nah0` saw stale `tyo4` (`412`, `Time exceeded: Hop limit`) then stale `tyo5` (`824`) before converging to live `tyo6` (`915`, `8.216.110.61`) at ~7 min.
+  - `nah1` (`fb80::/60`, `systemctl stop bird` with `gn*` left up): direct neighbor `nah0` hit `65535` in `1–2 s`, while `tyo2` stayed stuck on stale routes for `25–90 s` (`123–145` stale routes still seen at `+90–110 s`).
+  - Temporary metric-`50000` drain on `nah1` (`65534` saturates to `65535` on the first hop): moved `nah0` in `2 s` and `tyo2` in `6 s`, with `seqno` settling at `+30 s` (`3 → 50`).
+- **Options if revisited later:**
+  1. Minimal hygiene: add `tayga@plat.service` to `systemd.services.bird.after` (and optionally `ExecStopPost = sleep 2`; longer `ExecStopPost` does **not** help because `bird` has already exited and drops return routes).
+  2. Avoid cycling impact: put always-on `tyo6` or `tyo2` at `anycastMetric = 0` so intermittent Aliyun nodes stay standby.
+  3. Best-effort drain: two static protocols (`plat_anycast` + `disabled;` `plat_anycast_drain` at `50000`), toggling `disable plat_anycast` **first** then `enable plat_anycast_drain` (since `enable` first does not trigger `babel_rt_notify` when `valid` and `router-id` are unchanged), guarded by `systemctl is-system-running = stopping` with `wants = [ "bird.service" ]` (not `requires`). Wait `~300 s` only if willing to trade slow shutdowns near Aliyun's ACPI timeout to outlast `280 s` expiry; a small sender-side BIRD patch bumping `seqno` proactively avoids relying on one-off `seqno` requests.
 
 ### Gravity status & diagnostics CLI (`gravity`)
 
