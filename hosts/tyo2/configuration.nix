@@ -179,6 +179,8 @@
     divi = {
       enable = true;
       prefix = "2a0c:b641:69c:fb44:0:4::/96";
+      anycastPrefix = "2a0c:b641:69c:fb44:a:4::/96";
+      anycastMetric = 1024;
       oif = "eth0";
     };
     srv6 = {

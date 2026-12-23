@@ -23,6 +23,8 @@ in
   export GRAVITY_SRV6_PREFIX=${lib.escapeShellArg (if cfg.srv6.enable then cfg.srv6.prefix else "")}
   export GRAVITY_DIVI_ENABLED=${if cfg.divi.enable then "1" else "0"}
   export GRAVITY_DIVI_PREFIX=${lib.escapeShellArg (if cfg.divi.enable then cfg.divi.prefix else "")}
+  export GRAVITY_ANYCAST_PLAT_ENABLED=${if (cfg.divi.enable && cfg.divi.anycastPrefix != null) then "1" else "0"}
+  export GRAVITY_ANYCAST_PLAT_PREFIX=${lib.escapeShellArg (if (cfg.divi.enable && cfg.divi.anycastPrefix != null) then cfg.divi.anycastPrefix else "")}
   export GRAVITY_RELOAD_ENABLED=${if cfg.reload.enable then "1" else "0"}
   export GRAVITY_RANET_ENABLED=${if cfg.config != null then "1" else "0"}
   export GRAVITY_BLACKHOLE_TIMER=${if cfg.blackholeCheck.enable then "1" else "0"}

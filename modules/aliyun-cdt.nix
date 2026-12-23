@@ -6,7 +6,7 @@
 # Per-host configuration.nix only needs:
 #   - networking.hostName, system.stateVersion
 #   - sops.defaultSopsFile + sops.secrets.ipsec
-#   - services.gravity.{divi.prefix,srv6.prefix,address,bird.prefix}
+#   - services.gravity.{divi.{prefix,anycastMetric},srv6.prefix,address,bird.prefix}
 { config, lib, pkgs, modulesPath, specialArgs, infraDomain, ... }:
 
 {
@@ -228,6 +228,7 @@
     divi = {
       enable = true;
       oif = "eth0";
+      anycastPrefix = "2a0c:b641:69c:fb44:a:4::/96";
     };
     srv6.enable = true;
     bird = {

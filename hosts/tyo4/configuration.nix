@@ -10,7 +10,10 @@
   };
 
   services.gravity = {
-    divi.prefix = "2a0c:b641:69c:fb94:0:4::/96";
+    divi = {
+      prefix = "2a0c:b641:69c:fb94:0:4::/96";
+      anycastMetric = 256;
+    };
     srv6.prefix = "2a0c:b641:69c:fb9";
     address = [ "2a0c:b641:69c:fb90::1/128" ];
     bird.prefix = "2a0c:b641:69c:fb90::/60";
