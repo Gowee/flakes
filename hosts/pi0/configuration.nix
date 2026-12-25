@@ -95,6 +95,18 @@
     RuntimeMaxUse = lib.mkForce "32M";
   };
 
+  # Ship journal entries to VictoriaLogs on nah0 via radish's Gravity SNAT.
+  # systemd-journal-upload automatically appends `/upload` to URL.
+  # State cursor stays on tmpfs `/`, so this adds zero SD card writes.
+  services.journald.upload = {
+    enable = true;
+    settings.Upload = {
+      URL = "http://[2a0c:b641:69c:faf0::1]:9428/insert/journald";
+      Compression = "zstd:4 lz4:2";
+      NetworkTimeoutSec = "60s";
+    };
+  };
+
   # ── Users & SSH ─────────────────────────────────────────────────────────
   users.mutableUsers = false;
   users.users.root.initialHashedPassword = "";

@@ -4,6 +4,7 @@
     ./configuration.nix
     ./gateway.nix
     ./beszel.nix
+    ./victorialogs.nix
     ./tut-pod
     #./mongodb
     self.nixosModules.beszel
