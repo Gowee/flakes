@@ -572,6 +572,19 @@ in
           "nat64"
           "divi"
         ] ++ lib.optional hasAnycastPlat "plat";
+        boundaryIfaces = tunNames ++ [ cfg.divi.oif ];
+        boundaryIfaceSet = lib.concatMapStringsSep ", " (n: "\"${n}\"") boundaryIfaces;
+        srv6Guard = lib.optionalString cfg.srv6.enable "ip6 daddr != ${cfg.srv6.prefix}6::/64 ";
+        ip6NotrackRule = lib.optionalString cfg.ipsec.enable ''
+          # Skip IPv6 conntrack for overlay ingress (attached only by the NAT66
+          # chain below). Excludes SRv6 localsids for End.DT6/stateful NAT66.
+          # Local mesh services on gravity are also untracked — exclude them
+          # before adding any ct-state firewall rules.
+          chain prerouting {
+            type filter hook prerouting priority raw; policy accept;
+            meta iifgroup ${toString config.services.charon-kernel.interfaceGroup} ${srv6Guard}notrack
+          }
+        '';
         mkTaygaService = name: {
           overrideStrategy = "asDropin";
           after = [ "sys-subsystem-net-devices-${name}.device" ];
@@ -704,6 +717,9 @@ in
           '';
         };
 
+        # Preload nft_ct for `notrack` on hosts with security.lockKernelModules = true (tyo2, nium0).
+        boot.kernelModules = lib.optional cfg.ipsec.enable "nft_ct";
+
         networking.nftables = {
           enable = true;
           tables = {
@@ -713,7 +729,8 @@ in
               content = ''
                 chain forward {
                   type filter hook forward priority 0;
-                  tcp flags syn tcp option maxseg size set 1200
+                  iifname { ${boundaryIfaceSet} } tcp flags & (syn | rst) == syn tcp option maxseg size 1201-65535 tcp option maxseg size set 1200
+                  oifname { ${boundaryIfaceSet} } tcp flags & (syn | rst) == syn tcp option maxseg size 1201-65535 tcp option maxseg size set 1200
                 }
               '';
             };
@@ -721,7 +738,7 @@ in
               name = "filter";
               family = "ip6";
               content = ''
-                chain postrouting {
+                ${ip6NotrackRule}chain postrouting {
                   type nat hook postrouting priority 100;
                   iifname "stateful" oifname "${cfg.divi.oif}" masquerade
                 }
