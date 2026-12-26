@@ -12,6 +12,7 @@ HEARTBEAT_EVERY="${TRAFFIC_CAP_HEARTBEAT_TICKS:-360}"
 MANAGE_GRAVITY="${TRAFFIC_CAP_MANAGE_GRAVITY:-1}"
 SYSTEMCTL="${TRAFFIC_CAP_SYSTEMCTL:-/run/current-system/systemd/bin/systemctl}"
 RUN_DIR="${TRAFFIC_CAP_RUN_DIR:-/run/traffic-cap}"
+USERDATA_URL="${TRAFFIC_CAP_USERDATA_URL:-}"
 
 if [[ "$MODE" != "outbound" && "$MODE" != "max" && "$MODE" != "hourly-max" ]]; then
   echo "ERROR: unsupported TRAFFIC_CAP_MODE='$MODE' (expected 'outbound', 'max', or 'hourly-max')" >&2
@@ -19,6 +20,10 @@ if [[ "$MODE" != "outbound" && "$MODE" != "max" && "$MODE" != "hourly-max" ]]; t
 fi
 if [[ ! "$LIMIT_GIB" =~ ^[1-9][0-9]*$ ]]; then
   echo "ERROR: invalid TRAFFIC_CAP_LIMIT_GIB='$LIMIT_GIB' (expected positive integer)" >&2
+  exit 1
+fi
+if [[ -n "$USERDATA_URL" && "$MODE" != "hourly-max" ]]; then
+  echo "ERROR: TRAFFIC_CAP_USERDATA_URL requires TRAFFIC_CAP_MODE='hourly-max'" >&2
   exit 1
 fi
 
@@ -40,6 +45,12 @@ capped=""
 warn_state=""
 tick_count=0
 sleep_pid=""
+userdata_fetched=0
+userdata_attempts=0
+userdata_retry_after=0
+userdata_warn_done=0
+userdata_month=""
+userdata_bytes=0
 
 cleanup() {
   if [[ -n "$sleep_pid" ]]; then
@@ -103,9 +114,10 @@ start_gravity() {
 write_state() {
   local tmp="${STATE_FILE}.tmp"
   mkdir -p "$RUN_DIR"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$state_month" "$state_hour" "$prev_hours_max" "$hour_rx" "$hour_tx" \
-    "$month_rx" "$prev_rx" "$month_tx" "$prev_tx" "${capped:-0}" >"$tmp"
+    "$month_rx" "$prev_rx" "$month_tx" "$prev_tx" "${capped:-0}" \
+    "${userdata_month:--}" "$userdata_bytes" >"$tmp"
   mv -f "$tmp" "$STATE_FILE"
 }
 
@@ -114,13 +126,22 @@ is_uint() {
 }
 
 load_state() {
-  local m="" h="" phm="" hrx="" htx="" mrx="" prx="" mtx="" ptx="" cap="" cur_m="" cur_h=""
+  local m="" h="" phm="" hrx="" htx="" mrx="" prx="" mtx="" ptx="" cap="" udm="" udb="" cur_m="" cur_h=""
   [[ -r "$STATE_FILE" ]] || return 1
-  IFS=$'\t' read -r m h phm hrx htx mrx prx mtx ptx cap <"$STATE_FILE" || return 1
+  IFS=$'\t' read -r m h phm hrx htx mrx prx mtx ptx cap udm udb _ <"$STATE_FILE" || return 1
   if [[ ! "$m" =~ ^[0-9]{4}-[0-9]{2}$ || ! "$h" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{2}$ ]] \
     || ! is_uint "$phm" || ! is_uint "$hrx" || ! is_uint "$htx" \
     || ! is_uint "$mrx" || ! is_uint "$prx" || ! is_uint "$mtx" || ! is_uint "$ptx" \
     || [[ "$cap" != "0" && "$cap" != "1" ]]; then
+    return 1
+  fi
+  if [[ -z "$udm" || "$udm" == "-" ]]; then
+    udm=""
+  elif [[ ! "$udm" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]]; then
+    return 1
+  fi
+  udb="${udb:-0}"
+  if [[ ! "$udb" =~ ^(0|[1-9][0-9]{0,14})$ ]]; then
     return 1
   fi
   # If the daemon was down across an hour/month boundary, reseed from vnstat so
@@ -140,8 +161,13 @@ load_state() {
   month_tx="$mtx"
   prev_tx="$ptx"
   capped="$cap"
+  userdata_month="$udm"
+  userdata_bytes="$udb"
+  if [[ -n "$udm" ]]; then
+    userdata_fetched=1
+  fi
   seeded=1
-  echo "resumed state ($state_month $state_hour, mode=$MODE): eff_base=${prev_hours_max} hour_rx=${hour_rx} hour_tx=${hour_tx} month_rx=${month_rx} month_tx=${month_tx} bytes, capped=${capped}"
+  echo "resumed state ($state_month $state_hour, mode=$MODE): eff_base=${prev_hours_max} hour_rx=${hour_rx} hour_tx=${hour_tx} month_rx=${month_rx} month_tx=${month_tx} bytes, capped=${capped}, userdata=${userdata_month:--}:${userdata_bytes}"
 }
 
 engage_cap() {
@@ -312,6 +338,79 @@ seed_from_vnstat() {
   esac
 }
 
+maybe_fetch_userdata() {
+  [[ -n "$USERDATA_URL" ]] || return 0
+  (( userdata_fetched == 0 )) || return 0
+
+  local now_ts=""
+  printf -v now_ts '%(%s)T' -1
+  if (( now_ts < userdata_retry_after )); then
+    return 0
+  fi
+
+  local tmp="${RUN_DIR}/userdata.tmp"
+  local http_code="" raw="" trimmed="" body_size=0
+  mkdir -p "$RUN_DIR"
+  rm -f "$tmp"
+
+  http_code=$(curl -s --noproxy '*' --connect-timeout 1 --max-time 2 -o "$tmp" -w '%{http_code}' "$USERDATA_URL" 2>/dev/null) || http_code="000"
+
+  if [[ "$http_code" == "200" && -r "$tmp" ]]; then
+    userdata_fetched=1
+    userdata_warn_done=0
+    body_size=$(wc -c <"$tmp")
+    if (( body_size == 0 )); then
+      echo "no userdata floor configured (empty HTTP 200)"
+      rm -f "$tmp"
+      return 0
+    fi
+    if (( body_size > 128 )); then
+      echo "userdata present (${body_size}B) but ignored (not '<YYYY-MM> <bytes>' format)"
+      rm -f "$tmp"
+      return 0
+    fi
+    raw=$(tr -d '\0\r' <"$tmp")
+    rm -f "$tmp"
+    trimmed="${raw#"${raw%%[![:space:]]*}"}"
+    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    if [[ "$trimmed" =~ ^([0-9]{4}-(0[1-9]|1[0-2]))[[:blank:]]+(0|[1-9][0-9]{0,14})$ ]]; then
+      userdata_month="${BASH_REMATCH[1]}"
+      userdata_bytes="${BASH_REMATCH[3]}"
+      echo "fetched userdata floor: month=$userdata_month bytes=$userdata_bytes ($((userdata_bytes / 1024 / 1024)) MiB)"
+    else
+      echo "userdata present but ignored (not '<YYYY-MM> <bytes>' format)"
+    fi
+    return 0
+  fi
+
+  rm -f "$tmp"
+  if [[ "$http_code" == "404" ]]; then
+    userdata_fetched=1
+    userdata_warn_done=0
+    echo "no userdata floor configured (HTTP 404)"
+    return 0
+  fi
+
+  userdata_attempts=$((userdata_attempts + 1))
+  if (( userdata_attempts >= 12 )); then
+    userdata_retry_after=$((now_ts + 60))
+  fi
+  if (( userdata_warn_done == 0 )); then
+    userdata_warn_done=1
+    echo "WARN: failed to fetch userdata floor from $USERDATA_URL (HTTP $http_code); continuing with local accounting and retrying"
+  fi
+}
+
+# Idempotent under completed-hours-only contract: eff = max(prev_hours_max, userdata_bytes) + cur_hour_max.
+apply_userdata_floor() {
+  (( seeded == 1 )) || return 0
+  [[ -n "$userdata_month" && "$userdata_month" == "$state_month" ]] || return 0
+  if (( userdata_bytes > prev_hours_max )); then
+    echo "applied userdata floor ($state_month): raised prev_hours_max from $((prev_hours_max / 1024 / 1024)) MiB to $((userdata_bytes / 1024 / 1024)) MiB (${prev_hours_max} -> ${userdata_bytes} bytes)"
+    prev_hours_max="$userdata_bytes"
+  fi
+}
+
 sleep_interval() {
   sleep "$INTERVAL" &
   sleep_pid=$!
@@ -382,6 +481,9 @@ while true; do
       fi
     fi
   fi
+
+  maybe_fetch_userdata
+  apply_userdata_floor
 
   eff_bytes=$(effective_bytes)
   if (( eff_bytes >= LIMIT_BYTES )); then

@@ -70,9 +70,9 @@ let
       }
 
       read_snapshot() {
-        local m="" h="" phm="" hrx="" htx="" mrx="" prx="" mtx="" ptx="" cap=""
-        local drx="" dtx="" live_rx="" live_tx="" live_hrx="" live_htx="" eff="" status=""
-        if [ ! -r "$STATE_FILE" ] || ! IFS=$'\t' read -r m h phm hrx htx mrx prx mtx ptx cap <"$STATE_FILE" 2>/dev/null; then
+        local m="" h="" phm="" hrx="" htx="" mrx="" prx="" mtx="" ptx="" cap="" udm="" udb=""
+        local drx="" dtx="" live_rx="" live_tx="" live_hrx="" live_htx="" eff="" status="" cloud_bytes="0"
+        if [ ! -r "$STATE_FILE" ] || ! IFS=$'\t' read -r m h phm hrx htx mrx prx mtx ptx cap udm udb _ <"$STATE_FILE" 2>/dev/null; then
           return 1
         fi
         if [[ -z "$m" || -z "$h" || ! "$phm" =~ ^(0|[1-9][0-9]*)$ \
@@ -80,6 +80,9 @@ let
           || ! "$mrx" =~ ^(0|[1-9][0-9]*)$ || ! "$prx" =~ ^(0|[1-9][0-9]*)$ \
           || ! "$mtx" =~ ^(0|[1-9][0-9]*)$ || ! "$ptx" =~ ^(0|[1-9][0-9]*)$ ]]; then
           return 1
+        fi
+        if [[ "$udm" == "$m" && "$udb" =~ ^[1-9][0-9]*$ ]]; then
+          cloud_bytes="$udb"
         fi
 
         drx=$(read_delta rx_bytes "$prx")
@@ -110,14 +113,15 @@ let
         else
           status="OK"
         fi
-        printf '%s\t%s\t%s\t%s\t%s\n' "$m" "$eff" "$live_rx" "$live_tx" "$status"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$m" "$eff" "$live_rx" "$live_tx" "$status" "$cloud_bytes"
       }
 
       format_line() {
         local m="$1" bytes="$2" rx_bytes="$3" tx_bytes="$4" status="$5" \
-          prev_rx="$6" prev_tx="$7" dt="$8" prefix="$9"
+          prev_rx="$6" prev_tx="$7" dt="$8" prefix="$9" cloud_bytes="''${10:-0}"
         LC_ALL=C awk -v m="$m" -v b="$bytes" -v rxb="$rx_bytes" -v txb="$tx_bytes" -v mode="$MODE" \
-            -v lim="$LIMIT_GIB" -v st="$status" -v prx="$prev_rx" -v ptx="$prev_tx" -v dt="$dt" -v pfx="$prefix" '
+            -v lim="$LIMIT_GIB" -v st="$status" -v prx="$prev_rx" -v ptx="$prev_tx" -v dt="$dt" -v pfx="$prefix" \
+            -v cb="$cloud_bytes" '
           function fmt_rate(bps) {
             mbps = (bps * 8.0) / 1000000.0
             if (bps >= 1048576.0) {
@@ -133,6 +137,9 @@ let
               detail = sprintf(", hourly-max, in=%.2f out=%.2f GiB", rxb / 1073741824.0, txb / 1073741824.0)
             } else if (mode == "max") {
               detail = sprintf(", max: in=%.2f out=%.2f GiB", rxb / 1073741824.0, txb / 1073741824.0)
+            }
+            if (cb > 0) {
+              detail = detail sprintf(", cloud=%.2f GiB", cb / 1073741824.0)
             }
             rate_str = ""
             if (mode == "max" || mode == "hourly-max") {
@@ -155,8 +162,8 @@ let
           fi
           exit 1
         fi
-        IFS=$'\t' read -r m eff live_rx live_tx status <<<"$snap"
-        format_line "$m" "$eff" "$live_rx" "$live_tx" "$status" -1 -1 0 ""
+        IFS=$'\t' read -r m eff live_rx live_tx status cloud_bytes <<<"$snap"
+        format_line "$m" "$eff" "$live_rx" "$live_tx" "$status" -1 -1 0 "" "$cloud_bytes"
         exit 0
       fi
 
@@ -167,12 +174,12 @@ let
         now_ts="$EPOCHREALTIME"
         printf -v now_hms '%(%H:%M:%S)T ' -1
         if snap=$(read_snapshot); then
-          IFS=$'\t' read -r m eff live_rx live_tx status <<<"$snap"
+          IFS=$'\t' read -r m eff live_rx live_tx status cloud_bytes <<<"$snap"
           dt=0
           if [[ -n "$prev_ts" ]]; then
             dt=$(LC_ALL=C awk -v a="$now_ts" -v b="$prev_ts" 'BEGIN { printf "%.6f", a - b }')
           fi
-          format_line "$m" "$eff" "$live_rx" "$live_tx" "$status" "$prev_rx" "$prev_tx" "$dt" "$now_hms"
+          format_line "$m" "$eff" "$live_rx" "$live_tx" "$status" "$prev_rx" "$prev_tx" "$dt" "$now_hms" "$cloud_bytes"
           prev_rx="$live_rx"
           prev_tx="$live_tx"
           prev_ts="$now_ts"
@@ -248,6 +255,8 @@ in
       default = true;
       description = "Print traffic-cap status once when starting an interactive login shell.";
     };
+
+    userdataFloor.enable = lib.mkEnableOption "Aliyun metadata user-data completed-hours traffic floor (requires mode = hourly-max)";
   };
 
   config = lib.mkIf cfg.enable (
@@ -268,6 +277,10 @@ in
         {
           assertion = config.services.vnstat.enable;
           message = "services.traffic-cap requires services.vnstat.enable = true";
+        }
+        {
+          assertion = !cfg.userdataFloor.enable || cfg.mode == "hourly-max";
+          message = "services.traffic-cap.userdataFloor requires services.traffic-cap.mode = \"hourly-max\"";
         }
       ];
 
@@ -303,6 +316,8 @@ in
             pkgs.iproute2
             pkgs.jq
             config.services.vnstat.package
+          ] ++ lib.optionals cfg.userdataFloor.enable [
+            pkgs.curl
           ];
           environment = {
             TRAFFIC_CAP_IFACE = cfg.interface;
@@ -313,6 +328,8 @@ in
             TRAFFIC_CAP_LATENCY = cfg.latency;
             TRAFFIC_CAP_INTERVAL = toString cfg.intervalSeconds;
             TRAFFIC_CAP_MANAGE_GRAVITY = if cfg.manageGravity then "1" else "0";
+          } // lib.optionalAttrs cfg.userdataFloor.enable {
+            TRAFFIC_CAP_USERDATA_URL = "http://100.100.100.200/latest/user-data";
           };
           serviceConfig = {
             Type = "simple";
