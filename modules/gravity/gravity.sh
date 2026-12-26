@@ -641,6 +641,7 @@ correlate_peers() {
   # Output columns:
   # 1:org 2:cn 3:iface 4:link_up 5:fam 6:ike_st 7:child_st 8:cost 9:nbr_routes
   # 10:hellos 11:rtt 12:rx_b 13:tx_b 14:rx_p 15:tx_p 16:best_routes 17:remote_ip 18:est_s
+  # 19:lnk_rxb 20:lnk_txb
   local tmp_links="$TMP_DIR/links.tsv" tmp_sas="$TMP_DIR/sas.tsv" tmp_nbrs="$TMP_DIR/nbrs.tsv" tmp_routes="$TMP_DIR/routes.tsv"
 
   printf '%s\n' "$GN_LINKS_TSV" >"$tmp_links"
@@ -711,8 +712,8 @@ correlate_peers() {
         brc = (ifc in best_cnt ? best_cnt[ifc] : 0)
         rip = (ifc in sa_rip ? sa_rip[ifc] : "-")
         est = (ifc in sa_est ? sa_est[ifc] : 0)
-        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
-          org, cn, ifc, lnk_up[ifc], fam, ike, cst, cost, nrt, hel, rtt, rxb, txb, rxp, txp, brc, rip, est
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
+          org, cn, ifc, lnk_up[ifc], fam, ike, cst, cost, nrt, hel, rtt, rxb, txb, rxp, txp, brc, rip, est, lnk_rxb[ifc], lnk_txb[ifc]
       }
     }
   ' "$tmp_links" "$tmp_sas" "$tmp_nbrs" "$tmp_routes" | sort -t$'\t' -k1,1 -k2,2 -k5,5)
@@ -1131,11 +1132,11 @@ print_peer_table() {
   local show_conn="${2:-0}"
 
   printf '%s%-15s %-15s %-12s %-4s %-12s %-6s %-6s %-8s %-15s %-6s%s\n' \
-    "$C_BOLD" "ORG" "PEER" "IFACE" "FAM" "SA" "COST" "HELLO" "RTT" "RX / TX" "ROUTES" "$C_RESET"
+    "$C_BOLD" "ORG" "PEER" "IFACE" "FAM" "SA" "COST" "HELLO" "RTT" "IF RX/TX" "ROUTES" "$C_RESET"
 
   local shown=0 omitted=0 omitted_bad=0
-  local org cn ifc up fam ike cst cost _nrt hel rtt rxb txb rxp txp brc _rip _est
-  while IFS=$'\t' read -r org cn ifc up fam ike cst cost _nrt hel rtt rxb txb rxp txp brc _rip _est; do
+  local org cn ifc up fam ike cst cost _nrt hel rtt _rxb _txb rxp txp brc _rip _est lnk_rxb lnk_txb
+  while IFS=$'\t' read -r org cn ifc up fam ike cst cost _nrt hel rtt _rxb _txb rxp txp brc _rip _est lnk_rxb lnk_txb; do
     [[ -z "$ifc" ]] && continue
     local is_bad=0
     if [[ "$up" != "UP" || "$ike" != "ESTABLISHED" || "$cost" == "-" ]]; then
@@ -1183,7 +1184,7 @@ print_peer_table() {
     local hel_str="-"
     [[ "$hel" != "-" ]] && hel_str="${hel}/16"
     local traf_str
-    traf_str="$(fmt_bytes "$rxb")/$(fmt_bytes "$txb")"
+    traf_str="$(fmt_bytes "$lnk_rxb")/$(fmt_bytes "$lnk_txb")"
 
     local line_color=""
     if (( is_bad == 1 )); then
@@ -1401,6 +1402,7 @@ render_json() {
       rtt_ms: (try (.[10] | tonumber) catch null),
       rx_bytes: (try (.[11] | tonumber) catch 0), tx_bytes: (try (.[12] | tonumber) catch 0),
       rx_packets: (try (.[13] | tonumber) catch 0), tx_packets: (try (.[14] | tonumber) catch 0),
+      link_rx_bytes: (try (.[18] | tonumber) catch 0), link_tx_bytes: (try (.[19] | tonumber) catch 0),
       best_routes: (try (.[15] | tonumber) catch 0), remote_ip: .[16]
     }]
   ' <<<"$JOINED_PEERS_TSV")
