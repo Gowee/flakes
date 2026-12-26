@@ -255,6 +255,7 @@
     limitGiB = 195;
     rate = "256kbit";
     burst = "16kb";
+    userdataFloor.enable = true;
   };
 
   # ── Network (IPv4 DHCP only; IPv6 kernel stack stays for gravity) ─────
