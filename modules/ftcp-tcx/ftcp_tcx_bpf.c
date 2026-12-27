@@ -111,8 +111,9 @@ static __always_inline __u32 add_v6_addrs(const struct in6_addr *saddr,
 }
 
 static __always_inline __u16 tcp_hdr_csum_v4(__be32 saddr, __be32 daddr,
-					     const struct tcphdr *tcph, int tcp_len)
+					     const struct tcphdr *tcph, const __u8 *opts)
 {
+	int tcp_len = opts ? 40 : 20;
 	__u32 sum = 0;
 	sum += (saddr & 0xffff) + (saddr >> 16);
 	sum += (daddr & 0xffff) + (daddr >> 16);
@@ -122,18 +123,20 @@ static __always_inline __u16 tcp_hdr_csum_v4(__be32 saddr, __be32 daddr,
 #pragma unroll
 	for (int i = 0; i < 10; i++)
 		sum += p[i];
-	if (tcp_len == 40) {
+	if (opts) {
+		const __u16 *op = (const __u16 *)opts;
 #pragma unroll
-		for (int i = 10; i < 20; i++)
-			sum += p[i];
+		for (int i = 0; i < 10; i++)
+			sum += op[i];
 	}
 	return fold_csum(sum);
 }
 
 static __always_inline __u16 tcp_hdr_csum_v6(const struct in6_addr *saddr,
 					     const struct in6_addr *daddr,
-					     const struct tcphdr *tcph, int tcp_len)
+					     const struct tcphdr *tcph, const __u8 *opts)
 {
+	int tcp_len = opts ? 40 : 20;
 	__u32 sum = add_v6_addrs(saddr, daddr);
 	sum += bpf_htons(IPPROTO_TCP);
 	sum += bpf_htons((__u16)tcp_len);
@@ -141,10 +144,11 @@ static __always_inline __u16 tcp_hdr_csum_v6(const struct in6_addr *saddr,
 #pragma unroll
 	for (int i = 0; i < 10; i++)
 		sum += p[i];
-	if (tcp_len == 40) {
+	if (opts) {
+		const __u16 *op = (const __u16 *)opts;
 #pragma unroll
-		for (int i = 10; i < 20; i++)
-			sum += p[i];
+		for (int i = 0; i < 10; i++)
+			sum += op[i];
 	}
 	return fold_csum(sum);
 }
@@ -569,12 +573,12 @@ static __always_inline int xdp_reply_ctrl_v4(struct xdp_md *ctx, struct ethhdr *
 	tcp->check = 0;
 	tcp->urg_ptr = 0;
 
+	__u8 opts[20] = {};
 	if (use_opts) {
-		__u8 opts[20];
 		build_syn_opts(opts, tsecr);
 		__builtin_memcpy((__u8 *)tcp + 20, opts, 20);
 	}
-	tcp->check = tcp_hdr_csum_v4(ip->saddr, ip->daddr, tcp, tcp_len);
+	tcp->check = tcp_hdr_csum_v4(ip->saddr, ip->daddr, tcp, use_opts ? opts : NULL);
 
 	if (cur_len > frame_len) {
 		if (bpf_xdp_adjust_tail(ctx, (int)(frame_len - cur_len)) < 0)
@@ -618,12 +622,12 @@ static __always_inline int xdp_reply_ctrl_v6(struct xdp_md *ctx, struct ethhdr *
 	tcp->check = 0;
 	tcp->urg_ptr = 0;
 
+	__u8 opts[20] = {};
 	if (use_opts) {
-		__u8 opts[20];
 		build_syn_opts(opts, tsecr);
 		__builtin_memcpy((__u8 *)tcp + 20, opts, 20);
 	}
-	tcp->check = tcp_hdr_csum_v6(&ip6->saddr, &ip6->daddr, tcp, tcp_len);
+	tcp->check = tcp_hdr_csum_v6(&ip6->saddr, &ip6->daddr, tcp, use_opts ? opts : NULL);
 
 	if (cur_len > frame_len) {
 		if (bpf_xdp_adjust_tail(ctx, (int)(frame_len - cur_len)) < 0)
@@ -881,10 +885,10 @@ static __always_inline int tcx_reply_ctrl(struct __sk_buff *skb, __u8 family, __
 	tcp->check = 0;
 	tcp->urg_ptr = 0;
 
+	__u8 opts[20] = {};
 	if (use_opts) {
 		if ((void *)((__u8 *)tcp + 40) > data_end)
 			return TCX_DROP;
-		__u8 opts[20];
 		build_syn_opts(opts, tsecr);
 		__builtin_memcpy((__u8 *)tcp + 20, opts, 20);
 	}
@@ -901,7 +905,7 @@ static __always_inline int tcx_reply_ctrl(struct __sk_buff *skb, __u8 family, __
 		ip->frag_off = bpf_htons(0x4000);
 		ip->check = 0;
 		ip->check = ipv4_csum(ip);
-		tcp->check = tcp_hdr_csum_v4(ip->saddr, ip->daddr, tcp, tcp_len);
+		tcp->check = tcp_hdr_csum_v4(ip->saddr, ip->daddr, tcp, use_opts ? opts : NULL);
 	} else {
 		struct ipv6hdr *ip6 = (void *)((__u8 *)data + l2_len);
 		if ((void *)(ip6 + 1) > data_end)
@@ -911,7 +915,7 @@ static __always_inline int tcx_reply_ctrl(struct __sk_buff *skb, __u8 family, __
 		ip6->daddr = orig_s;
 		ip6->payload_len = bpf_htons((__u16)tcp_len);
 		ip6->hop_limit = 64;
-		tcp->check = tcp_hdr_csum_v6(&ip6->saddr, &ip6->daddr, tcp, tcp_len);
+		tcp->check = tcp_hdr_csum_v6(&ip6->saddr, &ip6->daddr, tcp, use_opts ? opts : NULL);
 	}
 
 	if (bpf_skb_change_tail(skb, (unsigned int)new_len, 0) < 0)
