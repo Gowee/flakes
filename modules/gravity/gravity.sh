@@ -21,6 +21,7 @@ DIVI_PREFIX="${GRAVITY_DIVI_PREFIX:-}"
 ANYCAST_PLAT_ENABLED="${GRAVITY_ANYCAST_PLAT_ENABLED:-0}"
 ANYCAST_PLAT_PREFIX="${GRAVITY_ANYCAST_PLAT_PREFIX:-}"
 RELOAD_ENABLED="${GRAVITY_RELOAD_ENABLED:-0}"
+SYNC_ENABLED="${GRAVITY_SYNC_ENABLED:-0}"
 RANET_ENABLED="${GRAVITY_RANET_ENABLED:-0}"
 BLACKHOLE_TIMER="${GRAVITY_BLACKHOLE_TIMER:-0}"
 TRAFFIC_CAP_ENABLED="${GRAVITY_TRAFFIC_CAP_ENABLED:-0}"
@@ -60,6 +61,8 @@ Commands:
   peers               Show IPsec SAs and Babel neighbors
   routes              Show Babel routing table (enriched with peer CN)
   blackhole           Run Babel transit blackhole probe (check-blackhole.sh)
+  pause               Stop and runtime-mask routing/IPsec/timers until resume/reboot
+  resume              Unmask and restart runtime-paused Gravity units
   watch [seconds]     Continuously refresh status (default: 5s)
 
 Options:
@@ -134,7 +137,7 @@ while (( $# > 0 )); do
     *)
       if [[ -z "$CMD" ]]; then
         case "$1" in
-          status|diag|check|peers|routes|blackhole|watch)
+          status|diag|check|peers|routes|blackhole|pause|resume|watch)
             CMD="$1"
             [[ "$CMD" == "check" ]] && CMD="diag"
             ;;
@@ -214,6 +217,8 @@ is_own_org() {
 
 # Global state populated by collect_all()
 CAPPED=0
+PAUSED=0
+PAUSED_UNITS=""
 REG_EXISTS=0
 REG_VALID=0
 REG_AGE_S=-1
@@ -270,11 +275,140 @@ add_diag() {
   esac
 }
 
+is_unit_runtime_masked() {
+  local u="$1"
+  [[ -L "/run/systemd/system/${u}" && "$(readlink "/run/systemd/system/${u}" 2>/dev/null || true)" == "/dev/null" ]]
+}
+
+collect_pause_units() {
+  PAUSE_TIMERS=()
+  PAUSE_SERVICES=()
+  PAUSE_START_UNITS=()
+  PAUSE_MASK_UNITS=()
+
+  if [[ "$RELOAD_ENABLED" == "1" ]]; then
+    PAUSE_TIMERS+=("gravity-registry.timer")
+    PAUSE_SERVICES+=("gravity-registry.service")
+  fi
+  if [[ "$BLACKHOLE_TIMER" == "1" ]]; then
+    PAUSE_TIMERS+=("gravity-blackhole-check.timer")
+    PAUSE_SERVICES+=("gravity-blackhole-check.service")
+  fi
+  if [[ "$SYNC_ENABLED" == "1" ]]; then
+    PAUSE_TIMERS+=("gravity-sync.timer")
+    PAUSE_SERVICES+=("gravity-sync.service" "gravity-sync-auth.service")
+    PAUSE_START_UNITS+=("gravity-sync-auth.service")
+  fi
+  if [[ "$BIRD_ENABLED" == "1" ]]; then
+    PAUSE_SERVICES+=("bird.service")
+    PAUSE_START_UNITS+=("bird.service")
+  fi
+  if [[ "$IPSEC_ENABLED" == "1" ]]; then
+    # Include charon-kernel.service explicitly because PartOf=strongswan-swanctl.service
+    # stops it indirectly when strongswan-swanctl stops.
+    PAUSE_SERVICES+=("gravity-ipsec.service" "strongswan-swanctl.service" "charon-kernel.service")
+    PAUSE_START_UNITS+=("gravity-ipsec.service" "strongswan-swanctl.service" "charon-kernel.service")
+  fi
+  if (( ${#PAUSE_TIMERS[@]} > 0 )); then
+    PAUSE_START_UNITS+=("${PAUSE_TIMERS[@]}")
+    PAUSE_MASK_UNITS+=("${PAUSE_TIMERS[@]}")
+  fi
+  if (( ${#PAUSE_SERVICES[@]} > 0 )); then
+    PAUSE_MASK_UNITS+=("${PAUSE_SERVICES[@]}")
+  fi
+  return 0
+}
+
+cmd_pause() {
+  if (( IS_ROOT == 0 )); then
+    echo "gravity pause must run as root" >&2
+    exit 2
+  fi
+  local -a PAUSE_TIMERS=() PAUSE_SERVICES=() PAUSE_START_UNITS=() PAUSE_MASK_UNITS=()
+  collect_pause_units
+  if (( ${#PAUSE_MASK_UNITS[@]} == 0 )); then
+    echo "No manageable Gravity units enabled on ${HOST}."
+    return 0
+  fi
+
+  local stop_rc=0
+  # Stop and runtime-mask timers first so nothing triggers mid-shutdown, while
+  # keeping service After= definitions intact for the graceful stop below.
+  if (( ${#PAUSE_TIMERS[@]} > 0 )); then
+    systemctl stop -- "${PAUSE_TIMERS[@]}" || stop_rc=$?
+    systemctl mask --runtime -- "${PAUSE_TIMERS[@]}" || stop_rc=$?
+  fi
+  # Single stop call preserves transitive reverse-After= ordering:
+  # bird.service -> gravity-ipsec.service -> strongswan-swanctl.service.
+  # Still mask even if stop reported an error so units are not left half-active/restarting.
+  if (( ${#PAUSE_SERVICES[@]} > 0 )); then
+    systemctl stop -- "${PAUSE_SERVICES[@]}" || stop_rc=$?
+    systemctl mask --runtime -- "${PAUSE_SERVICES[@]}" || stop_rc=$?
+  fi
+
+  printf 'Paused Gravity on %s (runtime-masked until %sresume%s or reboot; VRF/SRv6/tayga/sync-sshd kept up):\n' \
+    "$HOST" "$C_BOLD" "$C_RESET"
+  printf '  %s\n' "${PAUSE_MASK_UNITS[@]}"
+  if (( stop_rc != 0 )); then
+    echo "Warning: one or more systemctl stop/mask operations failed (exit ${stop_rc})." >&2
+    return "$stop_rc"
+  fi
+}
+
+cmd_resume() {
+  if (( IS_ROOT == 0 )); then
+    echo "gravity resume must run as root" >&2
+    exit 2
+  fi
+  local -a PAUSE_TIMERS=() PAUSE_SERVICES=() PAUSE_START_UNITS=() PAUSE_MASK_UNITS=()
+  collect_pause_units
+  if (( ${#PAUSE_MASK_UNITS[@]} == 0 )); then
+    echo "No manageable Gravity units enabled on ${HOST}."
+    return 0
+  fi
+
+  local -a to_unmask=()
+  local u
+  for u in "${PAUSE_MASK_UNITS[@]}"; do
+    is_unit_runtime_masked "$u" && to_unmask+=("$u")
+  done
+  if (( ${#to_unmask[@]} > 0 )); then
+    systemctl unmask --runtime -- "${to_unmask[@]}"
+  fi
+
+  if [[ "$TRAFFIC_CAP_ENABLED" == "1" && -e /run/traffic-cap/capped ]]; then
+    echo "Unmasked Gravity units on ${HOST}, but /run/traffic-cap/capped is present; skipping start." >&2
+    return 0
+  fi
+
+  if (( ${#PAUSE_START_UNITS[@]} > 0 )); then
+    systemctl start -- "${PAUSE_START_UNITS[@]}"
+  fi
+
+  printf 'Resumed Gravity on %s (started %d units%s):\n' \
+    "$HOST" "${#PAUSE_START_UNITS[@]}" \
+    "$( (( ${#to_unmask[@]} > 0 )) && printf ', unmasked %d' "${#to_unmask[@]}" || printf '' )"
+  if (( ${#PAUSE_START_UNITS[@]} > 0 )); then
+    printf '  %s\n' "${PAUSE_START_UNITS[@]}"
+  fi
+}
+
 collect_traffic_cap() {
   CAPPED=0
   if [[ "$TRAFFIC_CAP_ENABLED" == "1" && -e /run/traffic-cap/capped ]]; then
     CAPPED=1
   fi
+  PAUSED=0
+  PAUSED_UNITS=""
+  local -a PAUSE_TIMERS=() PAUSE_SERVICES=() PAUSE_START_UNITS=() PAUSE_MASK_UNITS=()
+  collect_pause_units
+  local u
+  for u in "${PAUSE_MASK_UNITS[@]}"; do
+    if is_unit_runtime_masked "$u"; then
+      PAUSED=1
+      PAUSED_UNITS+="${PAUSED_UNITS:+, }${u}"
+    fi
+  done
 }
 
 collect_registry() {
@@ -325,6 +459,7 @@ collect_units() {
   [[ "$ANYCAST_PLAT_ENABLED" == "1" ]] && units+=("tayga@plat.service")
   [[ "$RELOAD_ENABLED" == "1" ]] && units+=("gravity-registry.timer" "gravity-registry.service")
   [[ "$BLACKHOLE_TIMER" == "1" ]] && units+=("gravity-blackhole-check.timer" "gravity-blackhole-check.service")
+  [[ "$SYNC_ENABLED" == "1" ]] && units+=("gravity-sync.timer" "gravity-sync.service" "gravity-sync-auth.service")
 
   UNITS_TSV=""
   UNITS_TOTAL=0
@@ -338,13 +473,21 @@ collect_units() {
     return 0
   fi
 
+  local masked_list="" u health _a _s _r
+  for u in "${units[@]}"; do
+    is_unit_runtime_masked "$u" && masked_list+=" ${u} "
+  done
+
   local parsed
-  parsed=$(awk -v capped="$CAPPED" '
+  parsed=$(awk -v capped="$CAPPED" -v masked_list="$masked_list" '
     function flush() {
       if (id == "") return
-      is_oneshot_timer_svc = (id == "gravity-registry.service" || id == "gravity-blackhole-check.service")
-      is_cap_managed = (id == "bird.service" || id == "strongswan-swanctl.service" || id == "gravity-ipsec.service" || id == "gravity-registry.timer" || id == "gravity-registry.service")
-      if (capped == "1" && is_cap_managed && active != "active") {
+      is_oneshot_timer_svc = (id == "gravity-registry.service" || id == "gravity-blackhole-check.service" || id == "gravity-sync.service" || id == "gravity-sync-auth.service")
+      is_cap_managed = (id == "bird.service" || id == "strongswan-swanctl.service" || id == "charon-kernel.service" || id == "gravity-ipsec.service" || id == "gravity-registry.timer" || id == "gravity-registry.service")
+      is_rt_masked = (index(masked_list, " " id " ") > 0)
+      if (is_rt_masked && active != "active") {
+        health = "paused"
+      } else if (capped == "1" && is_cap_managed && active != "active") {
         health = "capped"
       } else if (cond == "no" && active == "inactive") {
         health = "skipped"
@@ -374,11 +517,10 @@ collect_units() {
   ' <<<"$show_out")
 
   UNITS_TSV="$parsed"
-  local u health _a _s _r
   while IFS=$'\t' read -r u health _a _s _r; do
     [[ -z "$u" ]] && continue
     UNITS_TOTAL=$((UNITS_TOTAL + 1))
-    if [[ "$health" == "ok" || "$health" == "capped" || "$health" == "skipped" ]]; then
+    if [[ "$health" == "ok" || "$health" == "capped" || "$health" == "paused" || "$health" == "skipped" ]]; then
       UNITS_OK=$((UNITS_OK + 1))
     else
       UNITS_FAILED+="${UNITS_FAILED:+, }${u}(${_a}/${_r})"
@@ -764,11 +906,14 @@ run_passive_diag() {
   DIAG_WARN=0
   DIAG_FAIL=0
 
-  # 1. Traffic-cap
+  # 1. Traffic-cap / runtime pause
   if (( CAPPED == 1 )); then
     add_diag "WARN" "traffic-cap" "cap engaged (/run/traffic-cap/capped present); Gravity units intentionally paused"
   elif [[ "$TRAFFIC_CAP_ENABLED" == "1" ]]; then
     add_diag "PASS" "traffic-cap" "uncapped"
+  fi
+  if (( PAUSED == 1 )); then
+    add_diag "WARN" "paused" "runtime-masked via 'gravity pause' (${PAUSED_UNITS}); run 'gravity resume' or reboot"
   fi
 
   # 2. Systemd units
@@ -1003,8 +1148,8 @@ run_passive_diag() {
     fi
   fi
 
-  # 11. IPsec & Babel consistency (skip deep peer checks when intentionally traffic-capped or unprivileged)
-  if (( CAPPED == 0 )); then
+  # 11. IPsec & Babel consistency (skip deep peer checks when intentionally traffic-capped, paused, or unprivileged)
+  if (( CAPPED == 0 && PAUSED == 0 )); then
     if [[ "$IPSEC_ENABLED" == "1" ]]; then
       if (( IS_ROOT == 0 )); then
         add_diag "WARN" "ipsec-sas" "skipped (requires root)"
@@ -1266,6 +1411,10 @@ run_active_probes() {
     echo "  Skipped active probes (traffic-cap active)"
     return 0
   fi
+  if (( PAUSED == 1 )); then
+    echo "  Skipped active probes (paused via 'gravity pause')"
+    return 0
+  fi
 
   local vrf_exec="ip vrf exec gravity"
   local src_ip=""
@@ -1336,7 +1485,8 @@ render_status() {
   fi
 
   local cap_tag=""
-  (( CAPPED == 1 )) && cap_tag=" [TRAFFIC-CAP ENGAGED]"
+  (( CAPPED == 1 )) && cap_tag+=" [TRAFFIC-CAP ENGAGED]"
+  (( PAUSED == 1 )) && cap_tag+=" [PAUSED]"
 
   local ipsec_disp="disabled"
   if [[ "$IPSEC_ENABLED" == "1" ]]; then
@@ -1422,6 +1572,7 @@ render_json() {
     --argjson exit_cost "$EXIT_COST" \
     --argjson exit_rtt_ms "$EXIT_RTT_MS" \
     --argjson capped "$( (( CAPPED == 1 )) && echo true || echo false )" \
+    --argjson paused "$( (( PAUSED == 1 )) && echo true || echo false )" \
     --argjson reg_exists "$( (( REG_EXISTS == 1 )) && echo true || echo false )" \
     --argjson reg_valid "$( (( REG_VALID == 1 )) && echo true || echo false )" \
     --argjson reg_age_s "$REG_AGE_S" \
@@ -1453,6 +1604,7 @@ render_json() {
       srv6_prefix: $srv6_prefix,
       divi_prefix: $divi_prefix,
       capped: $capped,
+      paused: $paused,
       registry: {exists: $reg_exists, valid: $reg_valid, age_s: $reg_age_s, orgs: $reg_orgs, nodes: $reg_nodes, own_org_peers: $reg_own_org_peers},
       units: {total: $units_total, healthy: $units_ok, items: $units},
       links: {gn_total: $gn_total, gn_up: $gn_up},
@@ -1522,6 +1674,12 @@ case "$CMD" in
     bh_args=()
     (( OPT_ALL_LINKS == 1 )) && bh_args+=("--all-links")
     exec sh "$BLACKHOLE_SCRIPT" "${bh_args[@]}"
+    ;;
+  pause)
+    cmd_pause
+    ;;
+  resume)
+    cmd_resume
     ;;
   watch)
     trap 'rm -rf "$TMP_DIR"; exit 0' INT TERM

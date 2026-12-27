@@ -37,6 +37,8 @@ Examples:
   nix run .#gravity -- nah1            # Show full status on nah1
   nix run .#gravity -- tyo3 diag       # Run diagnostics on tyo3
   nix run .#gravity -- nah1 blackhole  # Run transit blackhole probe on nah1
+  nix run .#gravity -- tyo4 pause      # Temporarily stop & runtime-mask Gravity until resume/reboot
+  nix run .#gravity -- tyo4 resume     # Unmask & restart Gravity after pause
 EOF
 }
 
@@ -348,14 +350,16 @@ for h in "${HOSTS[@]}"; do
         elif .babel.exit_detail.kind == "disabled" then "disabled"
         else "none" end)
       else .babel.exit end),
-      (if .capped then "CAPPED" else "OK" end),
+      (if (.paused // false) then "PAUSED" elif .capped then "CAPPED" else "OK" end),
       .diag.pass,
       .diag.warn,
       .diag.fail
     ] | @tsv' "$out_file")
     IFS=$'\t' read -r r_host r_org r_units r_gn r_ipsec r_babel r_exit r_cap r_pass r_warn r_fail <<<"$row"
     diag_col="${C_GREEN}PASS(${r_pass})${C_RESET}"
-    if [[ "$r_cap" == "CAPPED" ]]; then
+    if [[ "$r_cap" == "PAUSED" ]]; then
+      diag_col="${C_YELLOW}PAUSED${C_RESET}"
+    elif [[ "$r_cap" == "CAPPED" ]]; then
       diag_col="${C_YELLOW}CAPPED${C_RESET}"
     elif (( r_fail > 0 )); then
       diag_col="${C_RED}FAIL(${r_fail}F,${r_warn}W)${C_RESET}"

@@ -26,6 +26,7 @@ in
   export GRAVITY_ANYCAST_PLAT_ENABLED=${if (cfg.divi.enable && cfg.divi.anycastPrefix != null) then "1" else "0"}
   export GRAVITY_ANYCAST_PLAT_PREFIX=${lib.escapeShellArg (if (cfg.divi.enable && cfg.divi.anycastPrefix != null) then cfg.divi.anycastPrefix else "")}
   export GRAVITY_RELOAD_ENABLED=${if cfg.reload.enable then "1" else "0"}
+  export GRAVITY_SYNC_ENABLED=${if cfg.sync.enable then "1" else "0"}
   export GRAVITY_RANET_ENABLED=${if cfg.config != null then "1" else "0"}
   export GRAVITY_BLACKHOLE_TIMER=${if cfg.blackholeCheck.enable then "1" else "0"}
   export GRAVITY_TRAFFIC_CAP_ENABLED=${if (config.services.traffic-cap.enable or false) then "1" else "0"}
