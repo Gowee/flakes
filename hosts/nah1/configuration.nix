@@ -67,6 +67,7 @@
   services.gravity = {
     enable = true;
     reload.enable = true;
+    sync.enable = true;
     blackholeCheck = {
       enable = true;
       ntfyUrlFile = config.sops.secrets.blackhole_check_ntfy_url.path;

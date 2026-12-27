@@ -98,6 +98,7 @@
   services.gravity = {
     enable = true;
     reload.enable = true;
+    sync.enable = true;
     divi = {
       enable = true;
       prefix = "2a0c:b641:69c:fb54:0:4::/96";

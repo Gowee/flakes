@@ -11,6 +11,52 @@ let
   stateful = config.systemd.network.netdevs.stateful.vrfConfig.Table;
   stateles = config.systemd.network.netdevs.stateles.vrfConfig.Table;
   hasAnycastPlat = cfg.divi.enable && cfg.divi.anycastPrefix != null;
+  domain = config.networking.domain;
+  syncObservers =
+    if cfg.sync.observers != [ ] then
+      cfg.sync.observers
+    else
+      map (h: "ssh://${h}.${domain}") [
+        "nah0"
+        "nah1"
+        "tyo2"
+        "nium0"
+        "tyo3"
+        "tyo4"
+        "tyo5"
+        "tyo6"
+      ];
+  syncKnownHostsFile = pkgs.writeText "gravity-known-hosts" (
+    lib.concatStringsSep "\n" cfg.sync.knownHosts + "\n"
+  );
+  gravitySyncCli = pkgs.writeShellApplication {
+    name = "gravity-sync";
+    runtimeInputs =
+      [
+        pkgs.coreutils
+        pkgs.curl
+        pkgs.gawk
+        pkgs.gnused
+        pkgs.jq
+        pkgs.openssh
+        pkgs.openssl
+        config.systemd.package
+      ]
+      ++ lib.optional cfg.ipsec.enable config.services.strongswan-swanctl.package;
+    text = ''
+      export GRAVITY_OBSERVER_NAME=${lib.escapeShellArg config.networking.hostName}
+      export GRAVITY_OBSERVER_FQDN=${lib.escapeShellArg config.networking.fqdn}
+      export GRAVITY_SYNC_MAX_AGE=${lib.escapeShellArg (toString cfg.sync.maxAge)}
+      export GRAVITY_SYNC_MIN_OBSERVERS=${lib.escapeShellArg (toString cfg.sync.minObservers)}
+      export GRAVITY_SYNC_OBSERVERS=${lib.escapeShellArg (lib.concatStringsSep " " syncObservers)}
+      export GRAVITY_SYNC_APPLY=${if cfg.sync.applyToIpsec then "1" else "0"}
+      export GRAVITY_KNOWN_HOSTS=${lib.escapeShellArg (toString syncKnownHostsFile)}
+      export GRAVITY_SYNC_SERVE_BIN="$0"
+      ${lib.optionalString cfg.ipsec.enable "export GRAVITY_IPSEC_KEY=${lib.escapeShellArg config.sops.secrets.ipsec.path}"}
+
+      ${builtins.readFile ./sync.sh}
+    '';
+  };
 
   gravityCli = pkgs.writeShellApplication {
     name = "gravity";
@@ -92,6 +138,46 @@ in
       };
     };
     reload.enable = mkEnableOption "auto reload registry";
+    sync = {
+      enable = mkEnableOption "serve registry/registry-dynamic/endpoints-dynamic over SSH (gravity user) and cross-check NAT endpoints";
+      observers = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "peer observer URLs (ssh://<host> or http[s]://...); defaults to ssh://<host>.<networking.domain> own-fleet hosts";
+      };
+      knownHosts = mkOption {
+        type = types.listOf types.str;
+        default = [
+          "nah0.${domain} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO9RhBq7JYBEzPRIWZj280kso4iR7BwARbXZ162FHvpH"
+          "nah1.${domain} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFvszPPlmtsJZOCuHwRsOO08u4wi01k4rGWcCH7QdEGc"
+          "tyo2.${domain} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP8HnDUDA6kcfDA+2kwKI8UVKHJto2x8f7y1Sg4ZLfDe"
+          "nium0.${domain} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHurcSwfLCj82LRGBTaAXiRIrubk/rem+aFVeLTChLRg"
+          "tyo4.${domain} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEIx3OU9JFRomHHQGY7zNbhuA66fvxDz1eYSuwOMG80n"
+          "tyo5.${domain} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAuofHd1iFc/YjC4JNDBPDKEqGSbmos3q4WE/T7iRdQB"
+        ];
+        description = "pinned SSH host keys used with StrictHostKeyChecking=yes when fetching peer endpoints";
+      };
+      maxAge = mkOption {
+        type = types.int;
+        default = 300;
+        description = "maximum age (seconds) for peer observations during merge";
+      };
+      minObservers = mkOption {
+        type = types.int;
+        default = 2;
+        description = "minimum agreeing observers required to fill a missing endpoint address";
+      };
+      interval = mkOption {
+        type = types.str;
+        default = "*:0/2";
+        description = "systemd OnCalendar schedule for endpoints-dynamic + merge";
+      };
+      applyToIpsec = mkOption {
+        type = types.bool;
+        default = false;
+        description = "feed /run/gravity/registry-dynamic.json to ranet when newer than /var/lib/gravity/registry.json";
+      };
+    };
     blackholeCheck = {
       enable = mkEnableOption "periodic Babel transit blackhole checker";
       interval = mkOption {
@@ -209,6 +295,10 @@ in
         {
           assertion = cfg.divi.anycastPrefix == null || cfg.divi.anycastMetric != null;
           message = "services.gravity.divi.anycastMetric must be set explicitly when services.gravity.divi.anycastPrefix is configured.";
+        }
+        {
+          assertion = !cfg.sync.enable || cfg.ipsec.enable;
+          message = "services.gravity.sync.enable requires services.gravity.ipsec.enable.";
         }
       ];
 
@@ -779,6 +869,10 @@ in
           mv /var/lib/gravity/registry.json.new /var/lib/gravity/registry.json
           /run/current-system/systemd/bin/systemctl reload-or-restart --no-block gravity || true
           /run/current-system/systemd/bin/systemctl reload-or-restart --no-block gravity-ipsec || true
+          ${lib.optionalString cfg.sync.enable ''
+            /run/current-system/systemd/bin/systemctl start --no-block gravity-sync-auth.service || true
+            /run/current-system/systemd/bin/systemctl start --no-block gravity-sync.service || true
+          ''}
         '';
         after = [ "network-online.target" "sops-install-secrets.service" ];
         wants = [ "network-online.target" "sops-install-secrets.service" ];
@@ -876,6 +970,89 @@ in
         wantedBy = [ "multi-user.target" ];
       };
     })
+    (mkIf cfg.sync.enable {
+      environment.systemPackages = [ gravitySyncCli ];
+
+      users.users.gravity = {
+        isSystemUser = true;
+        group = config.users.groups.gravity.name;
+        shell = pkgs.runtimeShell;
+        home = "/run/gravity";
+      };
+      users.groups.gravity = { };
+
+      systemd.tmpfiles.rules = [
+        "d /run/gravity 0755 root root - -"
+        "L+ /run/gravity/registry.json - - - - /var/lib/gravity/registry.json"
+      ];
+
+      # Serve registry/registry-dynamic/endpoints-dynamic over SSH using registry.json Ed25519 keys.
+      # Keep pre-auth limits conservative for 419 MiB Aliyun hosts (tyo3-tyo6).
+      services.openssh.settings = {
+        MaxStartups = lib.mkDefault "5:20:40";
+        PerSourceMaxStartups = lib.mkDefault 2;
+        PerSourceNetBlockSize = lib.mkDefault "32:128";
+        LoginGraceTime = lib.mkDefault 10;
+        MaxAuthTries = lib.mkDefault 2;
+      };
+      services.openssh.extraConfig = lib.mkAfter ''
+        Match User gravity
+          AuthorizedKeysFile /run/gravity/authorized_keys
+          ForceCommand ${gravitySyncCli}/bin/gravity-sync serve
+          AllowTcpForwarding no
+          AllowAgentForwarding no
+          AllowStreamLocalForwarding no
+          X11Forwarding no
+          PermitTTY no
+          MaxSessions 1
+          ClientAliveInterval 10
+          ClientAliveCountMax 1
+      '';
+
+      systemd.services.gravity-sync-auth = {
+        description = "Generate gravity SSH authorized_keys from registry.json";
+        unitConfig.AssertFileNotEmpty = "/var/lib/gravity/registry.json";
+        after = [ "local-fs.target" "systemd-tmpfiles-setup.service" ];
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = "${gravitySyncCli}/bin/gravity-sync auth";
+        };
+      };
+
+      systemd.services.gravity-sync = {
+        description = "Observe dynamic (unaddressed) ESTABLISHED endpoints and cross-check registry-dynamic.json";
+        unitConfig.AssertFileNotEmpty = "/var/lib/gravity/registry.json";
+        after = [
+          "network-online.target"
+          "systemd-tmpfiles-setup.service"
+          "sops-install-secrets.service"
+          "strongswan-swanctl.service"
+        ];
+        wants = [
+          "network-online.target"
+          "sops-install-secrets.service"
+        ];
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = pkgs.writeShellScript "gravity-sync-run" ''
+            set -euo pipefail
+            ${gravitySyncCli}/bin/gravity-sync endpoints-dynamic || true
+            ${gravitySyncCli}/bin/gravity-sync merge
+          '';
+        };
+      };
+
+      systemd.timers.gravity-sync = {
+        timerConfig = {
+          OnCalendar = cfg.sync.interval;
+          OnBootSec = "45s";
+          RandomizedDelaySec = "30s";
+          AccuracySec = "5s";
+        };
+        wantedBy = [ "timers.target" ];
+      };
+    })
     (mkIf cfg.ipsec.enable {
       sops.secrets.ipsec.sopsFile = ./secrets.yaml;
       environment.etc."ranet/config.json".source = (pkgs.formats.json { }).generate "config.json" {
@@ -914,7 +1091,15 @@ in
       };
       systemd.services.gravity-ipsec =
         let
-          command = "ranet --vici /run/strongswan/charon.vici -c /etc/ranet/config.json -r /var/lib/gravity/registry.json -k ${config.sops.secrets.ipsec.path}";
+          ranetCmd = regFile: "ranet --vici /run/strongswan/charon.vici -c /etc/ranet/config.json -r ${regFile} -k ${config.sops.secrets.ipsec.path}";
+          selectReg = ''
+            REG="/var/lib/gravity/registry.json"
+            ${lib.optionalString (cfg.sync.enable && cfg.sync.applyToIpsec) ''
+              if [ -s /run/gravity/registry-dynamic.json ] && [ /run/gravity/registry-dynamic.json -nt /var/lib/gravity/registry.json ]; then
+                REG="/run/gravity/registry-dynamic.json"
+              fi
+            ''}
+          '';
         in
         {
           path = [
@@ -924,16 +1109,23 @@ in
             pkgs.gawk
             pkgs.coreutils
           ];
-          script = "${command} up";
+          script = ''
+            ${selectReg}
+            ${ranetCmd "\"$REG\""} up
+          '';
           reload = ''
-            ${command} up
+            ${selectReg}
+            ${ranetCmd "\"$REG\""} up
             pruned="$(${pkgs.runtimeShell} ${./prune-stale-sas.sh} || true)"
             if [ -n "$pruned" ]; then
               printf '%s\n' "$pruned"
-              ${command} up
+              ${ranetCmd "\"$REG\""} up
             fi
           '';
-          preStop = "${command} down";
+          preStop = ''
+            ${selectReg}
+            ${ranetCmd "\"$REG\""} down
+          '';
           serviceConfig = {
             Type = "oneshot";
             Restart = "on-failure";

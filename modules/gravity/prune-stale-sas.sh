@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Terminate active initiator CONNECTING IKE_SAs whose cached remote IP no longer
-# matches any literal IP currently loaded in `swanctl --list-conns`.
+# Terminate active initiator CONNECTING IKE_SAs whose cached remote IP/port no
+# longer matches any literal endpoint currently loaded in `swanctl --list-conns`.
 #
 # `ranet` resolves peer hostnames via DNS and loads literal IPs into charon
 # via VICI `load-conn`, while `keyingtries=0` causes charon to keep retrying an
-# already-created CONNECTING IKE_SA against its originally bound IP forever.
+# already-created CONNECTING IKE_SA against its originally bound IP/port forever.
 # Running this after `ranet up` (and re-running `ranet up` when anything is
 # pruned) clears drifted CONNECTING SAs on the same cycle without disturbing
 # ESTABLISHED tunnels, passive handshakes, or retries to offline peers whose
-# IP has not changed.
+# endpoint has not changed.
 set -euo pipefail
 
 DRY_RUN=0
@@ -36,7 +36,7 @@ fi
 
 [ -s "$CONNS_FILE" ] && [ -s "$SAS_FILE" ] || exit 0
 
-# Emit "<ike_id> <conn_name> <cached_ip>" for each stale initiator CONNECTING SA.
+# Emit "<ike_id> <conn_name> <cached_endpoint>" for each stale initiator CONNECTING SA.
 awk '
   function is_ip(s) {
     return (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ ||
@@ -57,11 +57,19 @@ awk '
       for (i = 1; i <= n; i++) {
         addr = parts[i]
         gsub(/^[[:space:]]+|[[:space:]]+$/, "", addr)
-        sub(/\[[0-9]+\]$/, "", addr)
+        port = ""
+        if (match(addr, /\[[0-9]+\]$/)) {
+          port = substr(addr, RSTART + 1, RLENGTH - 2)
+          addr = substr(addr, 1, RSTART - 1)
+        }
         addr = tolower(addr)
         if (is_ip(addr)) {
           has_ip[conn] = 1
-          valid[conn, addr] = 1
+          valid_ip[conn, addr] = 1
+          if (port != "") {
+            has_ep[conn, addr] = 1
+            valid_ep[conn, addr, port] = 1
+          }
         }
       }
       next
@@ -82,10 +90,20 @@ awk '
   }
 
   in_sa && /^  remote / {
-    if (match($0, /@ [^[:space:]\[]+/)) {
-      ip = substr($0, RSTART + 2, RLENGTH - 2)
-      ip = tolower(ip)
-      if (is_ip(ip) && has_ip[sa_conn] && !((sa_conn, ip) in valid)) {
+    if (match($0, /@ [^[:space:]\[]+\[[0-9]+\]/)) {
+      ep = substr($0, RSTART + 2, RLENGTH - 2)
+      b = index(ep, "[")
+      ip = tolower(substr(ep, 1, b - 1))
+      port = substr(ep, b + 1, length(ep) - b - 1)
+      if (is_ip(ip) && has_ip[sa_conn]) {
+        if (((sa_conn, ip) in has_ep && !((sa_conn, ip, port) in valid_ep)) ||
+            (!((sa_conn, ip) in has_ep) && !((sa_conn, ip) in valid_ip))) {
+          print sa_id, sa_conn, ip "[" port "]"
+        }
+      }
+    } else if (match($0, /@ [^[:space:]\[]+/)) {
+      ip = tolower(substr($0, RSTART + 2, RLENGTH - 2))
+      if (is_ip(ip) && has_ip[sa_conn] && !((sa_conn, ip) in valid_ip)) {
         print sa_id, sa_conn, ip
       }
     }

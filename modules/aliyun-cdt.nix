@@ -225,6 +225,7 @@
   services.gravity = {
     enable = true;
     reload.enable = true;
+    sync.enable = true;
     divi = {
       enable = true;
       oif = "eth0";
