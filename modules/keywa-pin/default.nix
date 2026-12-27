@@ -5,6 +5,12 @@
 }:
 let
   cfg = config.keywa-pin;
+  defaultQdisc = config.boot.kernel.sysctl."net.core.default_qdisc" or null;
+  qdiscKernelModules = {
+    fq = [ "sch_fq" ];
+    fq_codel = [ "sch_fq_codel" ];
+    cake = [ "sch_cake" ];
+  };
 
   # The fetch-luks-key script. Bound to a name so we can both reference
   # it from the service's ExecStart AND add it to storePaths (which
@@ -203,6 +209,20 @@ in
     # ║ luks-key can reach keywa. Static IP or DHCP based on config.  ║
     # ║ Address must be in keywa's CIDR allowlist if using static IP. ║
     # ╚═════════════════════════════════════════════════════════════════╝
+    # Stage-1 initrd brings initrdInterface up before stage-2 systemd-sysctl runs,
+    # and KeepConfiguration=yes keeps the link up across pivot_root. Mirror stage-2
+    # net.core.default_qdisc (plus its kernel module) into initrd so the NIC gets
+    # the configured qdisc from first link-up instead of latching pfifo_fast.
+    boot.initrd.kernelModules = lib.optionals (defaultQdisc != null) (
+      qdiscKernelModules.${toString defaultQdisc} or [ ]
+    );
+
+    boot.initrd.systemd.contents."/etc/sysctl.d/60-default-qdisc.conf" = lib.mkIf (defaultQdisc != null) {
+      text = ''
+        net.core.default_qdisc = ${toString defaultQdisc}
+      '';
+    };
+
     boot.initrd.systemd.network = {
       enable = true;
       networks."10-initrd-eth" = {

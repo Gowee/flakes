@@ -77,7 +77,7 @@ Add new modules here so they're importable as `self.nixosModules.<name>` from a 
 
 tyo2 is the only host running **keywa-pin** (and `tmpfs /` impermanence with btrfs `@nix`/`@persist` inside LUKS, matching `tyo3`–`tyo6`'s `tmpfs /` layout via `modules/aliyun-cdt.nix`).
 
-- **Initrd networking (keywa-pin).** `initrdAddress`/`initrdGateway`/`initrdInterface` configure `eth0` in initrd to fetch the LUKS key. After `pivot_root`, the kernel keeps this state. This is load-bearing for LUKS unlock — do not strip it.
+- **Initrd networking (keywa-pin).** `initrdAddress`/`initrdGateway`/`initrdInterface` configure `eth0` in initrd to fetch the LUKS key. After `pivot_root`, the kernel keeps this state (`KeepConfiguration = "yes"` in both stage-1 and stage-2 `.network` units). This is load-bearing for LUKS unlock — do not strip it. Because an already-UP interface keeps its initial root qdisc (`pfifo_fast`) when stage-2 `systemd-sysctl` later sets `net.core.default_qdisc = fq`, `modules/keywa-pin/default.nix` also mirrors `net.core.default_qdisc` (and `sch_fq`) into stage-1 initrd and `hosts/tyo2/hardware-configuration.nix` sets `fairQueueingConfig.Parent = "root"` in stage 2.
 - **Impermanence.** Root is `tmpfs` (`512M`, `nodev,nosuid`), backed by LUKS btrfs subvolumes `/@nix` and `/@persist`. Only `/persist` survives. Bind-mounted from `/persist`: `/var/lib/gravity`, `/var/lib/vnstat`, `/var/lib/nixos`, `/var/log/journal`. Plus files `/etc/machine-id`, `/var/lib/sops.key`, `/etc/ssh/ssh_host_{rsa,ed25519}_key`. `/persist` itself is `neededForBoot = true` (set manually in `hardware-configuration.nix`; disko doesn't expose it on btrfs subvolumes).
 
 ## Boot-time ordering: gating services on netdevs

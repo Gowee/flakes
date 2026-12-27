@@ -199,6 +199,11 @@
         KeepConfiguration = "yes";
         IPv6PrivacyExtensions = "no";
       };
+      # Enforce fq in stage 2 so KeepConfiguration=yes (across initrd pivot_root or
+      # in-place reloads) never leaves the NIC latched on kernel-default pfifo_fast.
+      fairQueueingConfig = {
+        Parent = "root";
+      };
       # DHCP/RA config for providers that support it (uncomment if switching):
       # DHCP = "yes";
       # networkConfig = {
