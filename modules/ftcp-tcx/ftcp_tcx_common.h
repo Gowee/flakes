@@ -7,7 +7,6 @@
 #define FTCP_HDR_DIFF        12u
 #define FTCP_BASE_SEQ        0x100003e9u
 #define FTCP_BASE_ACK        0x200007d1u
-#define FTCP_SEQ_STRIDE      2048u
 
 #define FTCP_STATE_NONE      0u
 #define FTCP_STATE_EST       1u
@@ -47,9 +46,9 @@ struct peer_key {
 
 struct peer_val {
 	__u32 state;
-	__u32 seq_ctr;         /* per-peer monotonic counter (stride 2048) */
+	__u32 seq_ctr;         /* per-peer monotonic counter (stride payload_len+1) */
 	__u32 peer_seq;        /* highest observed peer seq+len when track_ack=1 */
-	__u32 pad;
+	__u32 win_primed;      /* 1 once non-SYN ACK sent/seen for WScale activation */
 	__u64 tx_pkts;
 	__u64 tx_partial_skip; /* skipped: ip_summed == CHECKSUM_PARTIAL */
 	__u64 tx_state_skip;   /* skipped: state != STATE_EST */

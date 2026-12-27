@@ -13,7 +13,7 @@
 //          (or optionally normalize upstream with xt_CHECKSUM --checksum-fill).
 //   - Unconditional data ACK rewrite on ingress: zero hash lookup on hot RX path.
 //   - Static fixed-size BPF_MAP_TYPE_HASH (no LRU eviction) for egress/state.
-//   - Per-peer atomic monotonic seq (stride 2048 > 1500) -> 0 GRO merges.
+//   - Per-peer atomic monotonic seq (stride payload_len+1) -> 0 GRO merges.
 #include <linux/bpf.h>
 #include <linux/if_ether.h>
 #include <linux/in.h>
@@ -295,7 +295,7 @@ static __always_inline void track_peer_seq(struct peer_val *val, __u32 end_seq, 
 {
 	__u32 cur = val->peer_seq;
 	if (reset || cur == 0 || (__s32)(end_seq - cur) > 0)
-		val->peer_seq = end_seq;
+		val->peer_seq = end_seq ? end_seq : 0xffffffffu;
 }
 
 static __always_inline void build_syn_opts(__u8 opts[20], __be32 tsecr)
@@ -306,7 +306,7 @@ static __always_inline void build_syn_opts(__u8 opts[20], __be32 tsecr)
 	opts[6] = 8; opts[7] = 10;                                /* Timestamps */
 	__builtin_memcpy(opts + 8, &tsval, 4);
 	__builtin_memcpy(opts + 12, &tsecr, 4);
-	opts[16] = 1; opts[17] = 3; opts[18] = 3; opts[19] = 7;   /* NOP, WScale 7 */
+	opts[16] = 1; opts[17] = 3; opts[18] = 3; opts[19] = 10;  /* NOP, WScale 10 (64 MiB win) */
 }
 
 SEC("tc")
@@ -493,7 +493,11 @@ int ftcp_tcx_egress(struct __sk_buff *skb)
 	if ((void *)(tcp + 1) > data_end)
 		return TCX_DROP;
 
-	__u32 seq_host = FTCP_BASE_SEQ + __sync_fetch_and_add(&val->seq_ctr, FTCP_SEQ_STRIDE);
+	/* Stride payload_len+1 leaves a 1-byte gap between consecutive packets:
+	 * prevents Linux GRO merging (exact seq == prev_end match) with minimal
+	 * sequence-space consumption. */
+	__u32 payload_len = tcp_len - sizeof(struct tcphdr);
+	__u32 seq_host = FTCP_BASE_SEQ + __sync_fetch_and_add(&val->seq_ctr, payload_len + 1u);
 	__u32 ack_host = (cfg->track_ack && val->peer_seq) ? val->peer_seq : FTCP_BASE_ACK;
 	__be32 tcp_seq = bpf_htonl(seq_host);
 	__be32 tcp_ack = bpf_htonl(ack_host);
@@ -807,6 +811,7 @@ int ftcp_xdp_ingress(struct xdp_md *ctx)
 		if (!val)
 			return XDP_PASS;
 		val->state = FTCP_STATE_EST;
+		val->win_primed = 0;
 		__sync_fetch_and_add(&val->ctrl_rx, 1);
 		__sync_fetch_and_add(&val->ctrl_tx, 1);
 		__be32 reply_ack = bpf_htonl(bpf_ntohl(tcp->seq) + 1u);
@@ -830,6 +835,7 @@ int ftcp_xdp_ingress(struct xdp_md *ctx)
 		if (!val)
 			return XDP_DROP;
 		val->state = FTCP_STATE_EST;
+		val->win_primed = 1;
 		__sync_fetch_and_add(&val->ctrl_rx, 1);
 		__sync_fetch_and_add(&val->ctrl_tx, 1);
 		__be32 reply_seq = tcp->ack_seq;
@@ -846,6 +852,15 @@ int ftcp_xdp_ingress(struct xdp_md *ctx)
 		if (val) {
 			val->state = FTCP_STATE_EST;
 			__sync_fetch_and_add(&val->ctrl_rx, 1);
+			if (cfg->track_ack && __sync_val_compare_and_swap(&val->win_primed, 0, 1) == 0) {
+				/* Emit one non-SYN ACK so strict conntrack activates WScale for C->S. */
+				__sync_fetch_and_add(&val->ctrl_tx, 1);
+				__be32 reply_seq = bpf_htonl(FTCP_BASE_SEQ + val->seq_ctr);
+				__be32 reply_ack = bpf_htonl(val->peer_seq ? val->peer_seq : FTCP_BASE_ACK);
+				if (family == FTCP_AF_INET)
+					return xdp_reply_ctrl_v4(ctx, eth, ip4, tcp, 0x10, reply_seq, reply_ack, 0, 0);
+				return xdp_reply_ctrl_v6(ctx, eth, ip6, tcp, 0x10, reply_seq, reply_ack, 0, 0);
+			}
 		}
 		return XDP_DROP;
 	}
@@ -1092,6 +1107,7 @@ int ftcp_tcx_ingress(struct __sk_buff *skb)
 		if (!val)
 			return TCX_NEXT;
 		val->state = FTCP_STATE_EST;
+		val->win_primed = 0;
 		__sync_fetch_and_add(&val->ctrl_rx, 1);
 		__sync_fetch_and_add(&val->ctrl_tx, 1);
 		__be32 tsecr = 0;
@@ -1116,6 +1132,7 @@ int ftcp_tcx_ingress(struct __sk_buff *skb)
 		if (!val)
 			return TCX_DROP;
 		val->state = FTCP_STATE_EST;
+		val->win_primed = 1;
 		__sync_fetch_and_add(&val->ctrl_rx, 1);
 		__sync_fetch_and_add(&val->ctrl_tx, 1);
 		__be32 reply_ack = bpf_htonl(bpf_ntohl(tcp_seq) + 1u);
@@ -1128,6 +1145,13 @@ int ftcp_tcx_ingress(struct __sk_buff *skb)
 		if (val) {
 			val->state = FTCP_STATE_EST;
 			__sync_fetch_and_add(&val->ctrl_rx, 1);
+			if (cfg->track_ack && __sync_val_compare_and_swap(&val->win_primed, 0, 1) == 0) {
+				/* Emit one non-SYN ACK so strict conntrack activates WScale for C->S. */
+				__sync_fetch_and_add(&val->ctrl_tx, 1);
+				__be32 reply_seq = bpf_htonl(FTCP_BASE_SEQ + val->seq_ctr);
+				__be32 reply_ack = bpf_htonl(val->peer_seq ? val->peer_seq : FTCP_BASE_ACK);
+				return tcx_reply_ctrl(skb, family, l2_len, 0x10, reply_seq, reply_ack, 0, 0);
+			}
 		}
 		return TCX_DROP;
 	}

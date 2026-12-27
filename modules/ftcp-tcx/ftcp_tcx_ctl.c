@@ -98,7 +98,7 @@ static void fill_syn_opts(uint8_t opts[20])
 	opts[6] = 8; opts[7] = 10;                                /* Timestamps */
 	memcpy(opts + 8, &tsval, 4);
 	memset(opts + 12, 0, 4);
-	opts[16] = 1; opts[17] = 3; opts[18] = 3; opts[19] = 7;   /* NOP, WScale 7 */
+	opts[16] = 1; opts[17] = 3; opts[18] = 3; opts[19] = 10;  /* NOP, WScale 10 (64 MiB win) */
 }
 
 static int parse_u16_range(const char *s, uint16_t min_v, uint16_t max_v, uint16_t *out)
