@@ -12,6 +12,39 @@ let
   stateles = config.systemd.network.netdevs.stateles.vrfConfig.Table;
   hasAnycastPlat = cfg.divi.enable && cfg.divi.anycastPrefix != null;
   domain = config.networking.domain;
+  gravityIp =
+    if cfg.address != [ ] then
+      lib.head (lib.splitString "/" (lib.head cfg.address))
+    else
+      "";
+  gravitySshdConfig = pkgs.writeText "gravity-sync-sshd.conf" ''
+    Port 22
+    ListenAddress ${gravityIp}
+    PidFile /run/gravity-sshd.pid
+    ${lib.concatMapStringsSep "\n" (k: "HostKey ${k.path}") config.services.openssh.hostKeys}
+    AllowUsers gravity
+    PermitRootLogin no
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    UsePAM yes
+    AuthorizedKeysFile /run/gravity/authorized_keys
+    ForceCommand ${gravitySyncCli}/bin/gravity-sync serve
+    AllowTcpForwarding no
+    AllowAgentForwarding no
+    AllowStreamLocalForwarding no
+    X11Forwarding no
+    PermitTTY no
+    PermitUserEnvironment no
+    MaxSessions 1
+    MaxAuthTries 2
+    LoginGraceTime 10
+    MaxStartups 5:20:40
+    PerSourceMaxStartups 2
+    PerSourceNetBlockSize 32:128
+    ClientAliveInterval 10
+    ClientAliveCountMax 1
+    LogLevel INFO
+  '';
   syncObservers =
     if cfg.sync.observers != [ ] then
       cfg.sync.observers
@@ -177,6 +210,11 @@ in
         default = false;
         description = "feed /run/gravity/registry-dynamic.json to ranet when newer than /var/lib/gravity/registry.json";
       };
+      serveInGravity = mkOption {
+        type = types.bool;
+        default = true;
+        description = "run a dedicated gravity-user-only sshd bound to the gravity VRF address";
+      };
     };
     blackholeCheck = {
       enable = mkEnableOption "periodic Babel transit blackhole checker";
@@ -299,6 +337,10 @@ in
         {
           assertion = !cfg.sync.enable || cfg.ipsec.enable;
           message = "services.gravity.sync.enable requires services.gravity.ipsec.enable.";
+        }
+        {
+          assertion = !(cfg.sync.enable && cfg.sync.serveInGravity) || cfg.address != [ ];
+          message = "services.gravity.sync.serveInGravity requires services.gravity.address to be set.";
         }
       ];
 
@@ -1051,6 +1093,31 @@ in
           AccuracySec = "5s";
         };
         wantedBy = [ "timers.target" ];
+      };
+    })
+    (mkIf (cfg.sync.enable && cfg.sync.serveInGravity) {
+      # Dedicated minimal sshd bound to the gravity VRF so overlay peers can
+      # fetch registry/registry-dynamic/endpoints-dynamic with real source IPs
+      # (unlike socket-proxyd) and without exposing root SSH on the mesh.
+      systemd.services.gravity-sync-sshd = {
+        description = "Gravity-only SSH server inside the gravity VRF";
+        after = [
+          "network-online.target"
+          "sys-subsystem-net-devices-gravity.device"
+          "systemd-tmpfiles-setup.service"
+        ];
+        wants = [ "network-online.target" ];
+        bindsTo = [ "sys-subsystem-net-devices-gravity.device" ];
+        wantedBy = [ "multi-user.target" ];
+        restartTriggers = [ gravitySshdConfig ];
+        serviceConfig = {
+          BindNetworkInterface = "gravity";
+          ExecStartPre = "${config.services.openssh.package}/bin/sshd -t -f ${gravitySshdConfig}";
+          ExecStart = "${config.services.openssh.package}/bin/sshd -D -e -f ${gravitySshdConfig}";
+          ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
+          Restart = "on-failure";
+          RestartSec = 5;
+        };
       };
     })
     (mkIf cfg.ipsec.enable {
