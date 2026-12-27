@@ -34,7 +34,8 @@ struct ftcp_cfg_val {
 	__u16 max_outer_mtu;  /* host byte order, clamped <= 1500 */
 	__u8  is_ppp;         /* 1 = L3 skb (no Ethernet header, e.g. pppoe-wan) */
 	__u8  strict_ingress; /* 1 = require peer in ftcp_peers on ingress data path */
-	__u8  pad[2];
+	__u8  track_ack;      /* 1 = track peer TCP seq on ingress and echo as ack_seq */
+	__u8  pad;
 };
 
 struct peer_key {
@@ -47,6 +48,8 @@ struct peer_key {
 struct peer_val {
 	__u32 state;
 	__u32 seq_ctr;         /* per-peer monotonic counter (stride 2048) */
+	__u32 peer_seq;        /* highest observed peer seq+len when track_ack=1 */
+	__u32 pad;
 	__u64 tx_pkts;
 	__u64 tx_partial_skip; /* skipped: ip_summed == CHECKSUM_PARTIAL */
 	__u64 tx_state_skip;   /* skipped: state != STATE_EST */

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 // Tiny non-resident loader & ensure CLI for ftcp_tcx_bpf.o.
 // Usage:
-//   ftcp_tcx_ctl load   <obj.o> <ifname> <local_port> <max_mtu> <pin_dir> [--ppp] [--tcx-ingress] [--strict-ingress]
+//   ftcp_tcx_ctl load   <obj.o> <ifname> <local_port> <max_mtu> <pin_dir> [--ppp] [--tcx-ingress] [--strict-ingress] [--track-ack]
 //   ftcp_tcx_ctl unload <pin_dir>
 //   ftcp_tcx_ctl add    <pin_dir> <peer_ip> <peer_port>
 //   ftcp_tcx_ctl del    <pin_dir> <peer_ip> <peer_port>
@@ -307,7 +307,7 @@ static int unpin_all(const char *pin_dir)
 
 static int cmd_load(const char *obj_path, const char *ifname, uint16_t port,
 		    uint16_t mtu, const char *pin_dir, int is_ppp,
-		    int use_tcx_ingress, int strict_ingress)
+		    int use_tcx_ingress, int strict_ingress, int track_ack)
 {
 	unsigned int ifindex = if_nametoindex(ifname);
 	if (!ifindex) {
@@ -346,6 +346,7 @@ static int cmd_load(const char *obj_path, const char *ifname, uint16_t port,
 		.max_outer_mtu = mtu,
 		.is_ppp = (uint8_t)(is_ppp ? 1 : 0),
 		.strict_ingress = (uint8_t)(strict_ingress ? 1 : 0),
+		.track_ack = (uint8_t)(track_ack ? 1 : 0),
 	};
 	if (bpf_map_update_elem(bpf_map__fd(cfg_m), &k0, &cfg, BPF_ANY) < 0) {
 		perror("update ftcp_cfg");
@@ -355,7 +356,7 @@ static int cmd_load(const char *obj_path, const char *ifname, uint16_t port,
 	struct bpf_program *p_tcx_eg = bpf_object__find_program_by_name(obj, "ftcp_tcx_egress");
 	struct bpf_program *p_tcx_in = bpf_object__find_program_by_name(obj, "ftcp_tcx_ingress");
 	struct bpf_program *p_xdp_in = bpf_object__find_program_by_name(obj, "ftcp_xdp_ingress");
-	if (!p_tcx_eg || (!use_tcx_ingress && !p_xdp_in) || (use_tcx_ingress && !p_tcx_in)) {
+	if (!p_tcx_eg || !p_tcx_in || (!use_tcx_ingress && !p_xdp_in)) {
 		fprintf(stderr, "missing programs in %s\n", obj_path);
 		goto fail;
 	}
@@ -373,6 +374,21 @@ static int cmd_load(const char *obj_path, const char *ifname, uint16_t port,
 	fd = -1;
 
 	const char *mode = NULL;
+	if (!use_tcx_ingress) {
+		/* Prefer native XDP-DRV; fall back directly to TCX-L2 rather than XDP-SKB. */
+		LIBBPF_OPTS(bpf_link_create_opts, xdp_opts, .flags = XDP_FLAGS_DRV_MODE);
+		fd = bpf_link_create(bpf_program__fd(p_xdp_in), (int)ifindex, BPF_XDP, &xdp_opts);
+		if (fd >= 0) {
+			mode = "XDP-DRV";
+			snprintf(path, sizeof(path), "%s/link_xdp_ingress", pin_dir);
+			if (pin_link(fd, path) < 0)
+				goto fail;
+			close(fd);
+			fd = -1;
+		} else {
+			use_tcx_ingress = 1;
+		}
+	}
 	if (use_tcx_ingress) {
 		fd = bpf_link_create(bpf_program__fd(p_tcx_in), (int)ifindex, BPF_TCX_INGRESS, NULL);
 		if (fd < 0) {
@@ -385,29 +401,11 @@ static int cmd_load(const char *obj_path, const char *ifname, uint16_t port,
 		close(fd);
 		fd = -1;
 		mode = is_ppp ? "TCX-L3" : "TCX-L2";
-	} else {
-		LIBBPF_OPTS(bpf_link_create_opts, xdp_opts, .flags = XDP_FLAGS_DRV_MODE);
-		mode = "XDP-DRV";
-		fd = bpf_link_create(bpf_program__fd(p_xdp_in), (int)ifindex, BPF_XDP, &xdp_opts);
-		if (fd < 0) {
-			xdp_opts.flags = XDP_FLAGS_SKB_MODE;
-			mode = "XDP-SKB";
-			fd = bpf_link_create(bpf_program__fd(p_xdp_in), (int)ifindex, BPF_XDP, &xdp_opts);
-		}
-		if (fd < 0) {
-			fprintf(stderr, "XDP ingress attach failed: %s\n", strerror(errno));
-			goto fail;
-		}
-		snprintf(path, sizeof(path), "%s/link_xdp_ingress", pin_dir);
-		if (pin_link(fd, path) < 0)
-			goto fail;
-		close(fd);
-		fd = -1;
 	}
 
 	bpf_object__close(obj);
-	printf("LOADED if=%s(%u) port=%u mtu=%u ppp=%d strict=%d ingress=%s pin=%s\n",
-	       ifname, ifindex, port, mtu, is_ppp, strict_ingress, mode, pin_dir);
+	printf("LOADED if=%s(%u) port=%u mtu=%u ppp=%d strict=%d track_ack=%d ingress=%s pin=%s\n",
+	       ifname, ifindex, port, mtu, is_ppp, strict_ingress, track_ack, mode, pin_dir);
 	return 0;
 
 fail:
@@ -444,7 +442,7 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "load")) {
 		if (argc < 7) {
-			fprintf(stderr, "load obj if port mtu pin_dir [--ppp] [--tcx-ingress] [--strict-ingress]\n");
+			fprintf(stderr, "load obj if port mtu pin_dir [--ppp] [--tcx-ingress] [--strict-ingress] [--track-ack]\n");
 			return 2;
 		}
 		uint16_t port = 0, mtu = 0;
@@ -456,7 +454,7 @@ int main(int argc, char **argv)
 			fprintf(stderr, "invalid mtu: %s\n", argv[5]);
 			return 2;
 		}
-		int is_ppp = 0, use_tcx_in = 0, strict_in = 0;
+		int is_ppp = 0, use_tcx_in = 0, strict_in = 0, track_ack = 0;
 		for (int i = 7; i < argc; i++) {
 			if (!strcmp(argv[i], "--ppp"))
 				is_ppp = 1;
@@ -464,12 +462,14 @@ int main(int argc, char **argv)
 				use_tcx_in = 1;
 			else if (!strcmp(argv[i], "--strict-ingress"))
 				strict_in = 1;
+			else if (!strcmp(argv[i], "--track-ack"))
+				track_ack = 1;
 			else {
 				fprintf(stderr, "unknown flag: %s\n", argv[i]);
 				return 2;
 			}
 		}
-		return cmd_load(argv[2], argv[3], port, mtu, argv[6], is_ppp, use_tcx_in, strict_in);
+		return cmd_load(argv[2], argv[3], port, mtu, argv[6], is_ppp, use_tcx_in, strict_in, track_ack);
 	}
 	if (!strcmp(argv[1], "unload"))
 		return cmd_unload(argv[2]);
@@ -552,7 +552,7 @@ int main(int argc, char **argv)
 			fmt_peer_ip(&next, ipbuf, sizeof(ipbuf));
 			if (bpf_map_lookup_elem(pfd, &next, &v) == 0) {
 				printf("PEER %s[%s]:%u state=%s tx=%llu partial_skip=%llu "
-				       "state_skip=%llu failopen=%llu ctrl_rx=%llu ctrl_tx=%llu\n",
+				       "state_skip=%llu failopen=%llu ctrl_rx=%llu ctrl_tx=%llu peer_seq=0x%08x\n",
 				       next.family == FTCP_AF_INET6 ? "v6" : "v4",
 				       ipbuf, ntohs(next.port),
 				       v.state == FTCP_STATE_EST ? "EST" : "NONE",
@@ -561,7 +561,8 @@ int main(int argc, char **argv)
 				       (unsigned long long)v.tx_state_skip,
 				       (unsigned long long)v.tx_failopen,
 				       (unsigned long long)v.ctrl_rx,
-				       (unsigned long long)v.ctrl_tx);
+				       (unsigned long long)v.ctrl_tx,
+				       v.peer_seq);
 			}
 			key = next;
 			has_prev = 1;
@@ -604,8 +605,8 @@ int main(int argc, char **argv)
 				int need_ack = (!need_syn && (tick % keepalive_every == 0));
 				if (need_syn || need_ack) {
 					uint8_t fl = need_syn ? 0x02 : 0x10;
-					uint32_t seq = need_syn ? (FTCP_BASE_SEQ - 1u) : FTCP_BASE_SEQ;
-					uint32_t ack = need_syn ? 0u : FTCP_BASE_ACK;
+					uint32_t seq = need_syn ? (FTCP_BASE_SEQ - 1u) : (FTCP_BASE_SEQ + v.seq_ctr);
+					uint32_t ack = need_syn ? 0u : (v.peer_seq ? v.peer_seq : FTCP_BASE_ACK);
 					const char *kind = need_syn ? "SYN" : "ACK";
 					if (next.family == FTCP_AF_INET && strcmp(src_ip4, "-") != 0) {
 						if (send_raw_tcp4(ifname, src_ip4, next.addr, sport, next.port, fl, seq, ack) == 0)

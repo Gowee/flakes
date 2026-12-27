@@ -291,6 +291,13 @@ static __always_inline __be32 parse_tcp_tsval(const __u8 *opts, void *data_end, 
 	return 0;
 }
 
+static __always_inline void track_peer_seq(struct peer_val *val, __u32 end_seq, int reset)
+{
+	__u32 cur = val->peer_seq;
+	if (reset || cur == 0 || (__s32)(end_seq - cur) > 0)
+		val->peer_seq = end_seq;
+}
+
 static __always_inline void build_syn_opts(__u8 opts[20], __be32 tsecr)
 {
 	__be32 tsval = bpf_htonl((__u32)(bpf_ktime_get_ns() >> 20)); /* ~1 ms tick */
@@ -487,8 +494,9 @@ int ftcp_tcx_egress(struct __sk_buff *skb)
 		return TCX_DROP;
 
 	__u32 seq_host = FTCP_BASE_SEQ + __sync_fetch_and_add(&val->seq_ctr, FTCP_SEQ_STRIDE);
+	__u32 ack_host = (cfg->track_ack && val->peer_seq) ? val->peer_seq : FTCP_BASE_ACK;
 	__be32 tcp_seq = bpf_htonl(seq_host);
-	__be32 tcp_ack = bpf_htonl(FTCP_BASE_ACK);
+	__be32 tcp_ack = bpf_htonl(ack_host);
 	__be16 tcp_win = bpf_htons(65535);
 
 	tcp->source = sport;
@@ -706,14 +714,17 @@ int ftcp_xdp_ingress(struct xdp_md *ctx)
 	/* Hot path: data ACK rewrite. Unconditional by default (recovers dynamic-IP peers
 	 * without waiting for peer-map refresh); set strict_ingress=1 to enforce allowlist. */
 	if (flags == 0x10 && b12 == 0x50 && tcp->urg_ptr == 0 && tcp_payload_len > 0) {
-		if (cfg->strict_ingress) {
+		if (cfg->strict_ingress || cfg->track_ack) {
 			struct peer_key pk;
 			if (family == FTCP_AF_INET)
 				make_v4_key(&pk, ip4->saddr, tcp->source);
 			else
 				make_v6_key(&pk, &ip6->saddr, tcp->source);
-			if (!bpf_map_lookup_elem(&ftcp_peers, &pk))
+			struct peer_val *pv = bpf_map_lookup_elem(&ftcp_peers, &pk);
+			if (!pv && cfg->strict_ingress)
 				return XDP_PASS;
+			if (pv && cfg->track_ack)
+				track_peer_seq(pv, bpf_ntohl(tcp->seq) + tcp_payload_len, 0);
 		}
 		__be16 sport = tcp->source;
 		__be16 dport = tcp->dest;
@@ -798,18 +809,20 @@ int ftcp_xdp_ingress(struct xdp_md *ctx)
 		val->state = FTCP_STATE_EST;
 		__sync_fetch_and_add(&val->ctrl_rx, 1);
 		__sync_fetch_and_add(&val->ctrl_tx, 1);
+		__be32 reply_ack = bpf_htonl(bpf_ntohl(tcp->seq) + 1u);
+		if (cfg->track_ack)
+			track_peer_seq(val, bpf_ntohl(tcp->seq) + 1u, 1);
 		__be32 tsecr = 0;
 		int peer_has_opts = (tcp->doff >= 10);
 		if (tcp->doff > 5) {
 			__u8 opt_len = (__u8)((tcp->doff - 5) * 4);
 			tsecr = parse_tcp_tsval((const __u8 *)tcp + 20, data_end, opt_len);
 		}
-		__be32 reply_ack = bpf_htonl(bpf_ntohl(tcp->seq) + 1u);
 		if (family == FTCP_AF_INET)
 			return xdp_reply_ctrl_v4(ctx, eth, ip4, tcp, 0x12,
-						 bpf_htonl(FTCP_BASE_ACK), reply_ack, tsecr, peer_has_opts);
+						 bpf_htonl(FTCP_BASE_SEQ - 1u), reply_ack, tsecr, peer_has_opts);
 		return xdp_reply_ctrl_v6(ctx, eth, ip6, tcp, 0x12,
-					 bpf_htonl(FTCP_BASE_ACK), reply_ack, tsecr, peer_has_opts);
+					 bpf_htonl(FTCP_BASE_SEQ - 1u), reply_ack, tsecr, peer_has_opts);
 	}
 
 	/* SYN+ACK: transition ESTABLISHED and emit 3rd-step ACK (allowlisted peers only). */
@@ -821,6 +834,8 @@ int ftcp_xdp_ingress(struct xdp_md *ctx)
 		__sync_fetch_and_add(&val->ctrl_tx, 1);
 		__be32 reply_seq = tcp->ack_seq;
 		__be32 reply_ack = bpf_htonl(bpf_ntohl(tcp->seq) + 1u);
+		if (cfg->track_ack)
+			track_peer_seq(val, bpf_ntohl(tcp->seq) + 1u, 1);
 		if (family == FTCP_AF_INET)
 			return xdp_reply_ctrl_v4(ctx, eth, ip4, tcp, 0x10, reply_seq, reply_ack, 0, 0);
 		return xdp_reply_ctrl_v6(ctx, eth, ip6, tcp, 0x10, reply_seq, reply_ack, 0, 0);
@@ -1016,8 +1031,13 @@ int ftcp_tcx_ingress(struct __sk_buff *skb)
 	/* Hot path: data ACK rewrite. Uses bpf_skb_store_bytes(..., BPF_F_RECOMPUTE_CSUM)
 	 * so CHECKSUM_COMPLETE skb->csum stays valid on NICs/drivers that supply it. */
 	if (flags == 0x10 && b12 == 0x50 && tcp_urg == 0 && tcp_payload_len > 0) {
-		if (cfg->strict_ingress && !bpf_map_lookup_elem(&ftcp_peers, &key))
-			return TCX_NEXT;
+		if (cfg->strict_ingress || cfg->track_ack) {
+			struct peer_val *pv = bpf_map_lookup_elem(&ftcp_peers, &key);
+			if (!pv && cfg->strict_ingress)
+				return TCX_NEXT;
+			if (pv && cfg->track_ack)
+				track_peer_seq(pv, bpf_ntohl(tcp_seq) + tcp_payload_len, 0);
+		}
 
 		if (family == FTCP_AF_INET) {
 			struct iphdr ip_copy;
@@ -1086,8 +1106,10 @@ int ftcp_tcx_ingress(struct __sk_buff *skb)
 			}
 		}
 		__be32 reply_ack = bpf_htonl(bpf_ntohl(tcp_seq) + 1u);
+		if (cfg->track_ack)
+			track_peer_seq(val, bpf_ntohl(tcp_seq) + 1u, 1);
 		return tcx_reply_ctrl(skb, family, l2_len, 0x12,
-				      bpf_htonl(FTCP_BASE_ACK), reply_ack, tsecr, has_opts);
+				      bpf_htonl(FTCP_BASE_SEQ - 1u), reply_ack, tsecr, has_opts);
 	}
 
 	if ((flags & 0x17) == 0x12) {
@@ -1097,6 +1119,8 @@ int ftcp_tcx_ingress(struct __sk_buff *skb)
 		__sync_fetch_and_add(&val->ctrl_rx, 1);
 		__sync_fetch_and_add(&val->ctrl_tx, 1);
 		__be32 reply_ack = bpf_htonl(bpf_ntohl(tcp_seq) + 1u);
+		if (cfg->track_ack)
+			track_peer_seq(val, bpf_ntohl(tcp_seq) + 1u, 1);
 		return tcx_reply_ctrl(skb, family, l2_len, 0x10, tcp_ack, reply_ack, 0, 0);
 	}
 

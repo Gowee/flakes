@@ -56,6 +56,7 @@ let
     ++ lib.optional cfg.isPpp "--ppp"
     ++ lib.optional (cfg.ingressMode == "tcx") "--tcx-ingress"
     ++ lib.optional cfg.strictIngress "--strict-ingress"
+    ++ lib.optional cfg.trackAck "--track-ack"
   );
 
   xtChain = "FTCP_CHECKSUM";
@@ -205,6 +206,18 @@ in
         ftcp_peers before rewriting to UDP. Defaults to false so dynamic-IP
         peers (e.g. PPPoE reconnects) keep working without waiting for peer-map
         refresh; keep localPort reserved and firewall-filtered accordingly.
+      '';
+    };
+
+    trackAck = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        When true, track each allowlisted peer's latest TCP sequence end on
+        ingress and echo it as ack_seq on egress. Helps bidirectional traffic
+        traverse strict stateful TCP NATs (e.g. OpenWrt with
+        nf_conntrack_tcp_be_liberal=0); adds one peer-map lookup per ingress
+        data packet when strictIngress = false.
       '';
     };
 
