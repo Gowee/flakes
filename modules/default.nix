@@ -12,4 +12,5 @@
   beszel = import ./beszel;
   traffic-cap = import ./traffic-cap;
   aliyun-cdt = import ./aliyun-cdt.nix;
+  ftcp-tcx = import ./ftcp-tcx;
 }
