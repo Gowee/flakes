@@ -1,4 +1,4 @@
-{ ... }:
+{ pkgs, ... }:
 let
   gravityAddr = "2a0c:b641:69c:faf0::1";
 in
@@ -60,5 +60,36 @@ in
         iifname "gravity" udp dport 1514 ip6 saddr != @vl_allow counter drop
       }
     '';
+  };
+
+  # systemd-socket-proxyd rejects bracketed IPv6 literals ([addr]:port).
+  networking.hosts."${gravityAddr}" = [ "victorialogs.gravity" ];
+
+  # Bridge default-VRF loopback (for Traefik) into the gravity VRF without
+  # relaxing net.ipv4/6 l3mdev_accept or weakening VictoriaLogs isolation.
+  systemd.sockets.victorialogs-proxy = {
+    description = "Default-VRF loopback socket for VictoriaLogs";
+    wantedBy = [ "sockets.target" ];
+    listenStreams = [ "127.0.0.1:9428" ];
+  };
+
+  systemd.services.victorialogs-proxy = {
+    description = "Proxy 127.0.0.1:9428 into gravity VRF for VictoriaLogs";
+    requires = [
+      "victorialogs-proxy.socket"
+      "victorialogs.service"
+    ];
+    after = [
+      "victorialogs-proxy.socket"
+      "victorialogs.service"
+      "sys-subsystem-net-devices-gravity.device"
+    ];
+    bindsTo = [ "sys-subsystem-net-devices-gravity.device" ];
+    serviceConfig = {
+      ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --exit-idle-time=5min victorialogs.gravity:9428";
+      BindNetworkInterface = "gravity";
+      DynamicUser = true;
+      PrivateTmp = true;
+    };
   };
 }

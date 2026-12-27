@@ -9,6 +9,27 @@ with lib;
   };
   config = mkIf cfg.enable
     {
+      sops.secrets.victorialogs_ingest_users = {
+        sopsFile = ./secrets.yaml;
+        owner = "traefik";
+        group = "traefik";
+        mode = "0440";
+        restartUnits = [ "traefik.service" ];
+      };
+
+      sops.secrets.victorialogs_ui_users = {
+        sopsFile = ./secrets.yaml;
+        owner = "traefik";
+        group = "traefik";
+        mode = "0440";
+        restartUnits = [ "traefik.service" ];
+      };
+
+      systemd.services.traefik = {
+        after = [ "sops-install-secrets.service" ];
+        wants = [ "sops-install-secrets.service" ];
+      };
+
       services.traefik = {
         enable = true;
         staticConfigOptions = {
@@ -49,11 +70,59 @@ with lib;
             sniStrict = false;
           };
           http = {
+            middlewares = {
+              vl-ingest-auth = {
+                basicAuth = {
+                  usersFile = config.sops.secrets.victorialogs_ingest_users.path;
+                };
+              };
+              vl-ui-auth = {
+                basicAuth = {
+                  usersFile = config.sops.secrets.victorialogs_ui_users.path;
+                };
+              };
+              vl-ratelimit = {
+                rateLimit = {
+                  average = 20;
+                  burst = 60;
+                };
+              };
+              vl-ingest-limit = {
+                buffering = {
+                  maxRequestBodyBytes = 2097152;
+                };
+              };
+              vl-root-redirect = {
+                redirectRegex = {
+                  regex = "^(https?://[^/]+)/?$";
+                  replacement = "\${1}/select/vmui/";
+                  permanent = false;
+                };
+              };
+            };
             routers = {
               beszel = {
                 rule = "Host(`beszel.${config.networking.domain}`)";
                 entryPoints = [ "https" ];
                 service = "beszel";
+              };
+              vl-ingest = {
+                rule = "Host(`tally.${config.networking.domain}`) && Path(`/insert/jsonline`) && Method(`POST`)";
+                entryPoints = [ "https" ];
+                middlewares = [ "vl-ingest-auth" "vl-ratelimit" "vl-ingest-limit" ];
+                service = "victorialogs";
+              };
+              vl-ui-root = {
+                rule = "Host(`tally.${config.networking.domain}`) && Path(`/`)";
+                entryPoints = [ "https" ];
+                middlewares = [ "vl-ui-auth" "vl-ratelimit" "vl-root-redirect" ];
+                service = "victorialogs";
+              };
+              vl-ui = {
+                rule = "Host(`tally.${config.networking.domain}`) && PathPrefix(`/select/`)";
+                entryPoints = [ "https" ];
+                middlewares = [ "vl-ui-auth" "vl-ratelimit" ];
+                service = "victorialogs";
               };
             };
             services = {
@@ -61,6 +130,13 @@ with lib;
                 loadBalancer = {
                   servers = [
                     { url = "http://${config.services.beszel.hub.host}:${toString config.services.beszel.hub.port}"; }
+                  ];
+                };
+              };
+              victorialogs = {
+                loadBalancer = {
+                  servers = [
+                    { url = "http://127.0.0.1:9428"; }
                   ];
                 };
               };
