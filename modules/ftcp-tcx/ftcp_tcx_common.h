@@ -6,7 +6,7 @@
 
 #define FTCP_HDR_DIFF        12u
 #define FTCP_BASE_SEQ        0x100003e9u
-#define FTCP_BASE_ACK        0x200007d1u
+#define FTCP_BASE_ACK        FTCP_BASE_SEQ
 
 #define FTCP_STATE_NONE      0u
 #define FTCP_STATE_EST       1u

@@ -148,7 +148,7 @@ static int send_raw_tcp4(const char *ifname, const char *src_ip, const uint8_t d
 	int use_opts = (flags == 0x02);
 	int thlen = use_opts ? 40 : 20;
 	int tot = 20 + thlen;
-	uint8_t pkt[60] = {0};
+	_Alignas(4) uint8_t pkt[60] = {0};
 	struct iphdr *ip = (struct iphdr *)pkt;
 	struct tcphdr *tcp = (struct tcphdr *)(pkt + 20);
 
@@ -212,7 +212,7 @@ static int send_raw_tcp6(const char *ifname, const char *src_ip, const uint8_t d
 	int use_opts = (flags == 0x02);
 	int thlen = use_opts ? 40 : 20;
 	int tot = 40 + thlen;
-	uint8_t pkt[80] = {0};
+	_Alignas(4) uint8_t pkt[80] = {0};
 	struct ip6_hdr *ip6 = (struct ip6_hdr *)pkt;
 	struct tcphdr *tcp = (struct tcphdr *)(pkt + 40);
 
@@ -252,8 +252,9 @@ static int parse_peer_key(const char *ip_str, const char *port_str, struct peer_
 {
 	memset(k, 0, sizeof(*k));
 	char *end = NULL;
+	errno = 0;
 	long port = strtol(port_str, &end, 10);
-	if (!end || *end != '\0' || port <= 0 || port > 65535) {
+	if (errno || !end || *end != '\0' || port <= 0 || port > 65535) {
 		fprintf(stderr, "invalid port: %s\n", port_str);
 		return -1;
 	}
@@ -329,7 +330,17 @@ static int cmd_load(const char *obj_path, const char *ifname, uint16_t port,
 		fprintf(stderr, "open_file %s failed: %s\n", obj_path, strerror(errno));
 		return 1;
 	}
+	struct bpf_program *p_tcx_eg = bpf_object__find_program_by_name(obj, "ftcp_tcx_egress");
+	struct bpf_program *p_tcx_in = bpf_object__find_program_by_name(obj, "ftcp_tcx_ingress");
+	struct bpf_program *p_xdp_in = bpf_object__find_program_by_name(obj, "ftcp_xdp_ingress");
 	int fd = -1;
+	if (!p_tcx_eg || !p_tcx_in || (!use_tcx_ingress && !p_xdp_in)) {
+		fprintf(stderr, "missing programs in %s\n", obj_path);
+		goto fail;
+	}
+	if (use_tcx_ingress && p_xdp_in)
+		bpf_program__set_autoload(p_xdp_in, false);
+
 	if (bpf_object__load(obj) < 0) {
 		fprintf(stderr, "load failed: %s\n", strerror(errno));
 		goto fail;
@@ -350,14 +361,6 @@ static int cmd_load(const char *obj_path, const char *ifname, uint16_t port,
 	};
 	if (bpf_map_update_elem(bpf_map__fd(cfg_m), &k0, &cfg, BPF_ANY) < 0) {
 		perror("update ftcp_cfg");
-		goto fail;
-	}
-
-	struct bpf_program *p_tcx_eg = bpf_object__find_program_by_name(obj, "ftcp_tcx_egress");
-	struct bpf_program *p_tcx_in = bpf_object__find_program_by_name(obj, "ftcp_tcx_ingress");
-	struct bpf_program *p_xdp_in = bpf_object__find_program_by_name(obj, "ftcp_xdp_ingress");
-	if (!p_tcx_eg || !p_tcx_in || (!use_tcx_ingress && !p_xdp_in)) {
-		fprintf(stderr, "missing programs in %s\n", obj_path);
 		goto fail;
 	}
 
@@ -385,8 +388,12 @@ static int cmd_load(const char *obj_path, const char *ifname, uint16_t port,
 				goto fail;
 			close(fd);
 			fd = -1;
-		} else {
+		} else if (errno == EOPNOTSUPP || errno == EINVAL) {
+			fprintf(stderr, "XDP-DRV unavailable (%s), falling back to TCX-L2\n", strerror(errno));
 			use_tcx_ingress = 1;
+		} else {
+			fprintf(stderr, "XDP-DRV attach failed: %s\n", strerror(errno));
+			goto fail;
 		}
 	}
 	if (use_tcx_ingress) {
@@ -506,7 +513,11 @@ int main(int argc, char **argv)
 			close(fd);
 			return 2;
 		}
-		bpf_map_delete_elem(fd, &k);
+		if (bpf_map_delete_elem(fd, &k) < 0 && errno != ENOENT) {
+			perror("map_delete");
+			close(fd);
+			return 1;
+		}
 		close(fd);
 		printf("DELETED %s %s\n", argv[3], argv[4]);
 		return 0;
@@ -552,7 +563,8 @@ int main(int argc, char **argv)
 			fmt_peer_ip(&next, ipbuf, sizeof(ipbuf));
 			if (bpf_map_lookup_elem(pfd, &next, &v) == 0) {
 				printf("PEER %s[%s]:%u state=%s tx=%llu partial_skip=%llu "
-				       "state_skip=%llu failopen=%llu ctrl_rx=%llu ctrl_tx=%llu peer_seq=0x%08x\n",
+				       "state_skip=%llu failopen=%llu ctrl_rx=%llu ctrl_tx=%llu "
+				       "seq_ctr=%u peer_seq=0x%08x win_primed=%u\n",
 				       next.family == FTCP_AF_INET6 ? "v6" : "v4",
 				       ipbuf, ntohs(next.port),
 				       v.state == FTCP_STATE_EST ? "EST" : "NONE",
@@ -562,7 +574,9 @@ int main(int argc, char **argv)
 				       (unsigned long long)v.tx_failopen,
 				       (unsigned long long)v.ctrl_rx,
 				       (unsigned long long)v.ctrl_tx,
-				       v.peer_seq);
+				       v.seq_ctr,
+				       v.peer_seq,
+				       v.win_primed);
 			}
 			key = next;
 			has_prev = 1;
@@ -605,7 +619,7 @@ int main(int argc, char **argv)
 				int need_ack = (!need_syn && (tick % keepalive_every == 0));
 				if (need_syn || need_ack) {
 					uint8_t fl = need_syn ? 0x02 : 0x10;
-					uint32_t seq = need_syn ? (FTCP_BASE_SEQ - 1u) : (FTCP_BASE_SEQ + v.seq_ctr);
+					uint32_t seq = need_syn ? (FTCP_BASE_SEQ + v.seq_ctr - 1u) : (FTCP_BASE_SEQ + v.seq_ctr);
 					uint32_t ack = need_syn ? 0u : (v.peer_seq ? v.peer_seq : FTCP_BASE_ACK);
 					const char *kind = need_syn ? "SYN" : "ACK";
 					if (next.family == FTCP_AF_INET && strcmp(src_ip4, "-") != 0) {

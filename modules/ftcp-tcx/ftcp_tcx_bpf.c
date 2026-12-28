@@ -281,7 +281,7 @@ static __always_inline __be32 parse_tcp_tsval(const __u8 *opts, void *data_end, 
 		__u8 len = p[1];
 		if (len < 2 || i + len > opt_len)
 			break;
-		if (kind == 8 && len == 10 && (void *)(p + 6) <= data_end) {
+		if (kind == 8 && len == 10 && (void *)(p + 10) <= data_end) {
 			__be32 tsval = 0;
 			__builtin_memcpy(&tsval, p + 2, 4);
 			return tsval;
@@ -585,7 +585,7 @@ static __always_inline int xdp_reply_ctrl_v4(struct xdp_md *ctx, struct ethhdr *
 	tcp->check = 0;
 	tcp->urg_ptr = 0;
 
-	__u8 opts[20] = {};
+	__u8 opts[20] __attribute__((aligned(2))) = {};
 	if (use_opts) {
 		build_syn_opts(opts, tsecr);
 		__builtin_memcpy((__u8 *)tcp + 20, opts, 20);
@@ -634,7 +634,7 @@ static __always_inline int xdp_reply_ctrl_v6(struct xdp_md *ctx, struct ethhdr *
 	tcp->check = 0;
 	tcp->urg_ptr = 0;
 
-	__u8 opts[20] = {};
+	__u8 opts[20] __attribute__((aligned(2))) = {};
 	if (use_opts) {
 		build_syn_opts(opts, tsecr);
 		__builtin_memcpy((__u8 *)tcp + 20, opts, 20);
@@ -678,7 +678,7 @@ int ftcp_xdp_ingress(struct xdp_md *ctx)
 		if (ip4->frag_off & bpf_htons(0x3fff))
 			return XDP_PASS;
 		__u32 tot = bpf_ntohs(ip4->tot_len);
-		if (tot < 40)
+		if (tot < 40 || (long)((__u8 *)data_end - (__u8 *)data) < (long)(sizeof(struct ethhdr) + tot))
 			return XDP_PASS;
 		tcp = (void *)(ip4 + 1);
 		if ((void *)(tcp + 1) > data_end)
@@ -695,7 +695,7 @@ int ftcp_xdp_ingress(struct xdp_md *ctx)
 		if (ip6->nexthdr != IPPROTO_TCP)
 			return XDP_PASS;
 		__u32 pl = bpf_ntohs(ip6->payload_len);
-		if (pl < 20)
+		if (pl < 20 || (long)((__u8 *)data_end - (__u8 *)data) < (long)(sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + pl))
 			return XDP_PASS;
 		tcp = (void *)(ip6 + 1);
 		if ((void *)(tcp + 1) > data_end)
@@ -742,7 +742,7 @@ int ftcp_xdp_ingress(struct xdp_md *ctx)
 			struct iphdr ip_copy = *ip4;
 			__u32 new_tot = bpf_ntohs(ip_copy.tot_len) - FTCP_HDR_DIFF;
 			if (bpf_xdp_adjust_head(ctx, FTCP_HDR_DIFF) < 0)
-				return XDP_PASS;
+				return XDP_DROP;
 			data = (void *)(long)ctx->data;
 			data_end = (void *)(long)ctx->data_end;
 			eth = data;
@@ -769,7 +769,7 @@ int ftcp_xdp_ingress(struct xdp_md *ctx)
 			__u16 new_pl = (__u16)(bpf_ntohs(ip6_copy.payload_len) - FTCP_HDR_DIFF);
 			__be16 new_ulen = bpf_htons(new_pl);
 			if (bpf_xdp_adjust_head(ctx, FTCP_HDR_DIFF) < 0)
-				return XDP_PASS;
+				return XDP_DROP;
 			data = (void *)(long)ctx->data;
 			data_end = (void *)(long)ctx->data_end;
 			eth = data;
@@ -823,11 +823,12 @@ int ftcp_xdp_ingress(struct xdp_md *ctx)
 			__u8 opt_len = (__u8)((tcp->doff - 5) * 4);
 			tsecr = parse_tcp_tsval((const __u8 *)tcp + 20, data_end, opt_len);
 		}
+		__be32 reply_seq = bpf_htonl(FTCP_BASE_SEQ + (*(volatile __u32 *)&val->seq_ctr) - 1u);
 		if (family == FTCP_AF_INET)
 			return xdp_reply_ctrl_v4(ctx, eth, ip4, tcp, 0x12,
-						 bpf_htonl(FTCP_BASE_SEQ - 1u), reply_ack, tsecr, peer_has_opts);
+						 reply_seq, reply_ack, tsecr, peer_has_opts);
 		return xdp_reply_ctrl_v6(ctx, eth, ip6, tcp, 0x12,
-					 bpf_htonl(FTCP_BASE_SEQ - 1u), reply_ack, tsecr, peer_has_opts);
+					 reply_seq, reply_ack, tsecr, peer_has_opts);
 	}
 
 	/* SYN+ACK: transition ESTABLISHED and emit 3rd-step ACK (allowlisted peers only). */
@@ -835,7 +836,6 @@ int ftcp_xdp_ingress(struct xdp_md *ctx)
 		if (!val)
 			return XDP_DROP;
 		val->state = FTCP_STATE_EST;
-		val->win_primed = 1;
 		__sync_fetch_and_add(&val->ctrl_rx, 1);
 		__sync_fetch_and_add(&val->ctrl_tx, 1);
 		__be32 reply_seq = tcp->ack_seq;
@@ -915,7 +915,7 @@ static __always_inline int tcx_reply_ctrl(struct __sk_buff *skb, __u8 family, __
 	tcp->check = 0;
 	tcp->urg_ptr = 0;
 
-	__u8 opts[20] = {};
+	__u8 opts[20] __attribute__((aligned(2))) = {};
 	if (use_opts) {
 		if ((void *)((__u8 *)tcp + 40) > data_end)
 			return TCX_DROP;
@@ -988,11 +988,16 @@ int ftcp_tcx_ingress(struct __sk_buff *skb)
 		return TCX_NEXT;
 	}
 
-	if (bpf_skb_pull_data(skb, l2_len + ip_hdr_len + sizeof(struct tcphdr)) < 0)
-		return TCX_NEXT;
-
+	/* Fast-path filter before pulling/uncloning non-linear skbs on WAN forward path. */
 	void *data = (void *)(long)skb->data;
 	void *data_end = (void *)(long)skb->data_end;
+	if ((void *)((__u8 *)data + l2_len + ip_hdr_len + sizeof(struct tcphdr)) > data_end) {
+		if (bpf_skb_pull_data(skb, l2_len + ip_hdr_len + sizeof(struct tcphdr)) < 0)
+			return TCX_NEXT;
+		data = (void *)(long)skb->data;
+		data_end = (void *)(long)skb->data_end;
+	}
+
 	__u32 tcp_payload_len = 0;
 	__u32 old_tot_v4 = 0;
 	__u16 old_pl_v6 = 0;
@@ -1011,7 +1016,8 @@ int ftcp_tcx_ingress(struct __sk_buff *skb)
 			return TCX_NEXT;
 		old_tot_v4 = bpf_ntohs(ip4->tot_len);
 		__u32 tcp_hdr_len = tcp->doff * 4u;
-		if (old_tot_v4 < 40 || tcp_hdr_len < 20 || 20u + tcp_hdr_len > old_tot_v4)
+		if (old_tot_v4 < 40 || skb->len < l2_len + old_tot_v4 ||
+		    tcp_hdr_len < 20 || 20u + tcp_hdr_len > old_tot_v4)
 			return TCX_NEXT;
 		tcp_payload_len = old_tot_v4 - 20u - tcp_hdr_len;
 		make_v4_key(&key, ip4->saddr, tcp->source);
@@ -1023,7 +1029,8 @@ int ftcp_tcx_ingress(struct __sk_buff *skb)
 			return TCX_NEXT;
 		old_pl_v6 = bpf_ntohs(ip6->payload_len);
 		__u32 tcp_hdr_len = tcp->doff * 4u;
-		if (old_pl_v6 < 20 || tcp_hdr_len < 20 || tcp_hdr_len > old_pl_v6)
+		if (old_pl_v6 < 20 || skb->len < l2_len + sizeof(struct ipv6hdr) + old_pl_v6 ||
+		    tcp_hdr_len < 20 || tcp_hdr_len > old_pl_v6)
 			return TCX_NEXT;
 		tcp_payload_len = old_pl_v6 - tcp_hdr_len;
 		make_v6_key(&key, &ip6->saddr, tcp->source);
@@ -1046,6 +1053,8 @@ int ftcp_tcx_ingress(struct __sk_buff *skb)
 	/* Hot path: data ACK rewrite. Uses bpf_skb_store_bytes(..., BPF_F_RECOMPUTE_CSUM)
 	 * so CHECKSUM_COMPLETE skb->csum stays valid on NICs/drivers that supply it. */
 	if (flags == 0x10 && b12 == 0x50 && tcp_urg == 0 && tcp_payload_len > 0) {
+		if (skb->gso_size)
+			return TCX_NEXT;
 		if (cfg->strict_ingress || cfg->track_ack) {
 			struct peer_val *pv = bpf_map_lookup_elem(&ftcp_peers, &key);
 			if (!pv && cfg->strict_ingress)
@@ -1124,15 +1133,15 @@ int ftcp_tcx_ingress(struct __sk_buff *skb)
 		__be32 reply_ack = bpf_htonl(bpf_ntohl(tcp_seq) + 1u);
 		if (cfg->track_ack)
 			track_peer_seq(val, bpf_ntohl(tcp_seq) + 1u, 1);
+		__be32 reply_seq = bpf_htonl(FTCP_BASE_SEQ + (*(volatile __u32 *)&val->seq_ctr) - 1u);
 		return tcx_reply_ctrl(skb, family, l2_len, 0x12,
-				      bpf_htonl(FTCP_BASE_SEQ - 1u), reply_ack, tsecr, has_opts);
+				      reply_seq, reply_ack, tsecr, has_opts);
 	}
 
 	if ((flags & 0x17) == 0x12) {
 		if (!val)
 			return TCX_DROP;
 		val->state = FTCP_STATE_EST;
-		val->win_primed = 1;
 		__sync_fetch_and_add(&val->ctrl_rx, 1);
 		__sync_fetch_and_add(&val->ctrl_tx, 1);
 		__be32 reply_ack = bpf_htonl(bpf_ntohl(tcp_seq) + 1u);

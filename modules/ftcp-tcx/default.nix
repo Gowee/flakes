@@ -2,12 +2,20 @@
 let
   cfg = config.services.ftcp-tcx;
   pinDir = "/sys/fs/bpf/ftcp-tcx";
-  ifaceDevice = "sys-subsystem-net-devices-${cfg.interface}.device";
+  escapedIface = lib.replaceStrings [ "-" ] [ "\\x2d" ] cfg.interface;
+  ifaceDevice = "sys-subsystem-net-devices-${escapedIface}.device";
 
   ftcpPkg = pkgs.stdenv.mkDerivation {
     pname = "ftcp-tcx";
     version = "0.1.0";
-    src = ./.;
+    src = lib.fileset.toSource {
+      root = ./.;
+      fileset = lib.fileset.unions [
+        ./ftcp_tcx_common.h
+        ./ftcp_tcx_bpf.c
+        ./ftcp_tcx_ctl.c
+      ];
+    };
     nativeBuildInputs = [
       pkgs.llvmPackages.clang-unwrapped
     ];
@@ -25,7 +33,7 @@ let
         -I${pkgs.linuxHeaders}/include \
         -I${pkgs.libbpf}/include \
         -c ftcp_tcx_bpf.c -o ftcp_tcx_bpf.o
-      cc -O2 -Wall -Wextra -Werror \
+      ${pkgs.stdenv.cc.targetPrefix}cc -O2 -Wall -Wextra -Werror \
         ftcp_tcx_ctl.c -o ftcp_tcx_ctl \
         -I${pkgs.libbpf}/include \
         -L${pkgs.libbpf}/lib -lbpf -lelf -lz
@@ -40,8 +48,14 @@ let
     '';
   };
 
-  isIpv4Str = ip: builtins.match "([0-9]{1,3}\\.){3}[0-9]{1,3}" ip != null;
-  isIpv6Str = ip: builtins.match "[0-9A-Fa-f:]+" ip != null && lib.hasInfix ":" ip;
+  isIpv4Str = ip:
+    let
+      parts = lib.splitString "." ip;
+    in
+    builtins.match "([0-9]{1,3}\\.){3}[0-9]{1,3}" ip != null
+    && builtins.length parts == 4
+    && builtins.all (o: let n = lib.toIntBase10 o; in n >= 0 && n <= 255) parts;
+  isIpv6Str = ip: builtins.match "[0-9A-Fa-f:]+" ip != null && lib.hasInfix ":" ip && !lib.hasInfix ":::" ip;
   v4Peers = builtins.filter (p: !lib.hasInfix ":" p.ip) cfg.peers;
   v6Peers = builtins.filter (p: lib.hasInfix ":" p.ip) cfg.peers;
 
@@ -158,9 +172,11 @@ let
           ""|*[!0-9]*) tick=0 ;;
         esac
       fi
-      ftcp-tcx ensure ${pinDir} ${ifArg} ${src4Arg} ${src6Arg} ${toString cfg.localPort} "$tick" ${toString cfg.keepaliveEveryTicks}
+      rc=0
+      ftcp-tcx ensure ${pinDir} ${ifArg} ${src4Arg} ${src6Arg} ${toString cfg.localPort} "$tick" ${toString cfg.keepaliveEveryTicks} || rc=$?
       tick=$(( (tick + 1) % ${toString cfg.keepaliveEveryTicks} ))
       printf '%s\n' "$tick" >"$tick_file"
+      exit "$rc"
     '';
   };
 in
@@ -265,7 +281,7 @@ in
             description = "Remote peer IPv4 or IPv6 address.";
           };
           port = lib.mkOption {
-            type = lib.types.port;
+            type = lib.types.ints.between 1 65535;
             default = 13000;
             description = "Remote peer UDP/FakeTCP port.";
           };
@@ -353,12 +369,18 @@ in
       };
     };
 
+    systemd.services.nftables.serviceConfig.ExecStartPost = lib.mkIf (cfg.useXtChecksum && config.networking.nftables.enable) [
+      "${reloadXtScript}/bin/ftcp-tcx-reload-xt"
+    ];
+
     systemd.timers.ftcp-tcx-ensure = {
       description = "Periodic FakeTCP handshake and keepalive timer";
-      wantedBy = [ "timers.target" ];
+      after = [ "ftcp-tcx.service" ];
+      bindsTo = [ "ftcp-tcx.service" ];
+      wantedBy = [ "ftcp-tcx.service" ];
       timerConfig = {
-        OnBootSec = "0s";
-        OnUnitActiveSec = "${toString cfg.ensureIntervalSec}s";
+        OnActiveSec = "${toString cfg.ensureIntervalSec}s";
+        OnUnitInactiveSec = "${toString cfg.ensureIntervalSec}s";
         AccuracySec = "1s";
       };
     };
