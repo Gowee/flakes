@@ -250,31 +250,18 @@
     };
   };
 
-  services.ftcp-tcx =
-    let
-      allPeers = {
-        tyo2 = "216.23.121.85";
-        tyo3 = "8.211.136.97";
-        tyo4 = "47.91.24.22";
-        tyo5 = "47.91.3.119";
-        tyo6 = "8.216.110.61";
-      };
-    in
-    {
-      enable = true;
-      interface = "eth0";
-      localPort = 13000;
-      maxOuterMtu = 1500;
-      ingressMode = "xdp"; # falls back to TCX-L2 on Aliyun virtio_net
-      strictIngress = false;
-      trackAck = true;
-      useXtChecksum = false;
-      srcIpv4 = null; # auto-read DHCP IPv4 from eth0
-      peers = lib.mapAttrsToList (_: ip: { inherit ip; port = 13000; }) (
-        lib.filterAttrs (name: _: name != config.networking.hostName) allPeers
-      );
-      dynamicPeerCNs = [ ];
-    };
+  services.ftcp-tcx = {
+    enable = true;
+    interface = "eth0";
+    localPort = 13000;
+    maxOuterMtu = 1500;
+    ingressMode = "xdp"; # falls back to TCX-L2 on Aliyun virtio_net
+    strictIngress = false;
+    trackAck = true;
+    useXtChecksum = false;
+    srcIpv4 = null; # auto-read DHCP IPv4 from eth0
+    dynamicPeerOrgs = config.services.gravity.ownOrgs;
+  };
 
   services.traffic-cap = {
     enable = true;

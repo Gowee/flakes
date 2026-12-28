@@ -206,7 +206,7 @@
     };
   };
 
-  # ── FakeTCP (IPv4-only, Aliyun CDT + own-org peers) ───────────────────────────
+  # ── FakeTCP (IPv4-only, org-scoped dynamic peer discovery) ─────────────
   services.ftcp-tcx = {
     enable = true;
     interface = "eth0";
@@ -217,13 +217,7 @@
     trackAck = true;
     useXtChecksum = false;
     srcIpv4 = "216.23.121.85";
-    peers = [
-      { ip = "8.211.136.97"; port = 13000; } # tyo3
-      { ip = "47.91.24.22"; port = 13000; } # tyo4
-      { ip = "47.91.3.119"; port = 13000; } # tyo5
-      { ip = "8.216.110.61"; port = 13000; } # tyo6
-    ];
-    dynamicPeerCNs = [ ];
+    dynamicPeerOrgs = config.services.gravity.ownOrgs;
   };
 
   # ── Network ────────────────────────────────────────────────────────────

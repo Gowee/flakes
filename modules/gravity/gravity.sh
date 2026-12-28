@@ -968,6 +968,16 @@ run_passive_diag() {
     add_diag "PASS" "sysctls" "VRF/forwarding/l3mdev sysctls match"
   fi
 
+  if (( FTCP_ACTIVE == 1 )); then
+    if (( FTCP_CSUM_ERR > 0 )); then
+      add_diag "FAIL" "ftcp-tcx" "${FTCP_EST}/${FTCP_TOTAL} EST, tx_csum_err=${FTCP_CSUM_ERR} (rx=${FTCP_RX_RW}, tx=${FTCP_TX_FULL}+${FTCP_TX_INCR}, mtu_skip=${FTCP_MTU_SKIP})"
+    elif (( FTCP_MTU_SKIP > 0 )); then
+      add_diag "WARN" "ftcp-tcx" "${FTCP_EST}/${FTCP_TOTAL} EST, rx=${FTCP_RX_RW} tx=${FTCP_TX_FULL}+${FTCP_TX_INCR} err=0 mtu_skip=${FTCP_MTU_SKIP}"
+    else
+      add_diag "PASS" "ftcp-tcx" "${FTCP_EST}/${FTCP_TOTAL} EST, rx=${FTCP_RX_RW} tx=${FTCP_TX_FULL}+${FTCP_TX_INCR} err=0 mtu_skip=0"
+    fi
+  fi
+
   # 5. Core VRF and TUN devices
   local dev_bad=""
   dev_bad=$(jq -r --arg tbl "$TABLE" --arg sful "$STATEFUL_TABLE" --arg sles "$STATELES_TABLE" --arg divi "$DIVI_ENABLED" --arg plat "$ANYCAST_PLAT_ENABLED" '
@@ -1247,6 +1257,63 @@ run_passive_diag() {
   fi
 }
 
+collect_ftcp() {
+  FTCP_ACTIVE=0
+  FTCP_EST=0
+  FTCP_TOTAL=0
+  FTCP_RX_RW=0
+  FTCP_TX_FULL=0
+  FTCP_TX_INCR=0
+  FTCP_CSUM_ERR=0
+  FTCP_MTU_SKIP=0
+  FTCP_GSO_SKIP=0
+  FTCP_FRAG_SKIP=0
+  FTCP_ERR=""
+
+  [[ -d /sys/fs/bpf/ftcp-tcx ]] || return 0
+  local bin=""
+  if command -v ftcp-tcx >/dev/null 2>&1; then
+    bin=$(command -v ftcp-tcx)
+  elif [[ -x /run/current-system/sw/bin/ftcp-tcx ]]; then
+    bin="/run/current-system/sw/bin/ftcp-tcx"
+  else
+    return 0
+  fi
+  if (( IS_ROOT == 0 )); then
+    FTCP_ERR="requires root"
+    return 0
+  fi
+
+  local out=""
+  if ! out=$("$bin" status /sys/fs/bpf/ftcp-tcx 2>&1); then
+    FTCP_ERR="${out%%$'\n'*}"
+    return 0
+  fi
+  FTCP_ACTIVE=1
+  local parsed
+  parsed=$(awk '
+    /^GLOBAL / {
+      for (i = 2; i <= NF; i++) {
+        split($i, kv, "=")
+        g[kv[1]] = kv[2] + 0
+      }
+    }
+    /^PEER / {
+      tot++
+      for (i = 2; i <= NF; i++) {
+        if ($i == "state=EST") est++
+      }
+    }
+    END {
+      printf "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
+        est+0, tot+0,
+        g["rx_rw"]+0, g["tx_csum_full"]+0, g["tx_csum_incr"]+0,
+        g["tx_csum_err"]+0, g["tx_mtu_skip"]+0, g["tx_gso_skip"]+0, g["tx_frag_skip"]+0
+    }
+  ' <<<"$out")
+  IFS=$'\t' read -r FTCP_EST FTCP_TOTAL FTCP_RX_RW FTCP_TX_FULL FTCP_TX_INCR FTCP_CSUM_ERR FTCP_MTU_SKIP FTCP_GSO_SKIP FTCP_FRAG_SKIP <<<"$parsed"
+}
+
 collect_all() {
   collect_traffic_cap
   collect_registry
@@ -1254,6 +1321,7 @@ collect_all() {
   collect_links
   collect_sas
   collect_babel
+  collect_ftcp
   correlate_peers
   run_passive_diag
 }
@@ -1511,6 +1579,13 @@ render_status() {
     "$GN_UP" "$GN_TOTAL" "$ipsec_disp"
   printf '  Babel:     %s  |  Exit: %s\n' \
     "$babel_disp" "$EXIT_SUMMARY"
+  if (( FTCP_ACTIVE == 1 )); then
+    printf '  FakeTCP:   %d/%d EST  |  rx=%d tx=%d+%d err=%d mtu_skip=%d gso=%d frag=%d\n' \
+      "$FTCP_EST" "$FTCP_TOTAL" "$FTCP_RX_RW" "$FTCP_TX_FULL" "$FTCP_TX_INCR" \
+      "$FTCP_CSUM_ERR" "$FTCP_MTU_SKIP" "$FTCP_GSO_SKIP" "$FTCP_FRAG_SKIP"
+  elif [[ -n "$FTCP_ERR" ]]; then
+    printf '  FakeTCP:   unavailable (%s)\n' "$FTCP_ERR"
+  fi
 
   echo
   if (( OPT_ALL == 1 )); then
@@ -1592,6 +1667,16 @@ render_json() {
     --argjson diag_pass "$DIAG_PASS" \
     --argjson diag_warn "$DIAG_WARN" \
     --argjson diag_fail "$DIAG_FAIL" \
+    --argjson ftcp_active "$( (( FTCP_ACTIVE == 1 )) && echo true || echo false )" \
+    --argjson ftcp_est "$FTCP_EST" \
+    --argjson ftcp_total "$FTCP_TOTAL" \
+    --argjson ftcp_rx_rw "$FTCP_RX_RW" \
+    --argjson ftcp_tx_full "$FTCP_TX_FULL" \
+    --argjson ftcp_tx_incr "$FTCP_TX_INCR" \
+    --argjson ftcp_csum_err "$FTCP_CSUM_ERR" \
+    --argjson ftcp_mtu_skip "$FTCP_MTU_SKIP" \
+    --argjson ftcp_gso_skip "$FTCP_GSO_SKIP" \
+    --argjson ftcp_frag_skip "$FTCP_FRAG_SKIP" \
     --argjson checks "$checks_json" \
     --argjson units "$units_json" \
     --argjson peers "$peers_json" \
@@ -1616,6 +1701,7 @@ render_json() {
         exit_detail: {kind: $exit_kind, peer: $exit_peer, iface: $exit_iface, cost: $exit_cost, rtt_ms: $exit_rtt_ms}
       },
       diag: {pass: $diag_pass, warn: $diag_warn, fail: $diag_fail, checks: $checks},
+      ftcp: {active: $ftcp_active, est: $ftcp_est, total: $ftcp_total, rx_rw: $ftcp_rx_rw, tx_full: $ftcp_tx_full, tx_incr: $ftcp_tx_incr, csum_err: $ftcp_csum_err, mtu_skip: $ftcp_mtu_skip, gso_skip: $ftcp_gso_skip, frag_skip: $ftcp_frag_skip},
       peers: $peers
     }'
 }

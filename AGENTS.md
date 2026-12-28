@@ -298,7 +298,7 @@ ssh root@nah0.rua.st 'systemctl start telegram-user-tracker.service'
 
 ### Stale-IP `CONNECTING` IKE_SAs (`prune-stale-sas.sh`)
 
-- `ranet` resolves peer hostnames itself via `to_socket_addrs()` and pushes literal IPs to `charon` via VICI `load-conn`, while hardcoding `keyingtries: 0` (infinite retries). Once an `IKE_SA` enters `CONNECTING`, `charon` keeps retrying its originally bound IP forever even after a dynamic-IP peer redials (e.g. dynamic gateways).
+- `ranet` resolves peer hostnames itself via `to_socket_addrs()` and pushes literal IPs to `charon` via VICI `load-conn`, while hardcoding `keyingtries: 0` (infinite retries). Once an `IKE_SA` enters `CONNECTING`, `charon` keeps retrying its originally bound IP forever even after a dynamic-IP peer redials.
 - `modules/gravity/prune-stale-sas.sh` compares each active initiator (`_i*`) `CONNECTING` SA's remote IP against the literal IPs currently loaded in `swanctl --list-conns` and force-terminates drifted ones (`timeout 3 swanctl --terminate --force --ike-id`).
 - **Reload order is load-bearing:** `systemd.services.gravity-ipsec` `reload` must stay **`ranet up` → `prune-stale-sas.sh` → conditional second `ranet up` (only if ≥1 SA was pruned)**. Do not move pruning before the first `ranet up`, or it compares against the previous 15-minute cycle's IPs.
 - Safe dry-run check: `bash modules/gravity/prune-stale-sas.sh --dry-run`.
@@ -306,3 +306,7 @@ ssh root@nah0.rua.st 'systemctl start telegram-user-tracker.service'
 ### Force-push safety
 
 Before `--force-with-lease`, check `git log @{u}..HEAD` to confirm you're not about to clobber a peer's push.
+
+### Privacy
+
+未经确认，不把非公开网络拓扑和节点明文加到仓库（如动态公网 IP、域名、家庭/本地设备名等）。

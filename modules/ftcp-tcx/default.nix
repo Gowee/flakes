@@ -132,62 +132,91 @@ let
         [ -n "$src4" ] || src4="-"
       '';
 
-  syncDynamicPeers = lib.optionalString (cfg.dynamicPeerCNs != [ ]) ''
+  syncDynamicPeers = lib.optionalString (cfg.dynamicPeerOrgs != [ ]) ''
     sa_dump="$(swanctl --list-sas 2>/dev/null || true)"
     if [ -n "$sa_dump" ]; then
       static_ips=" ${lib.concatMapStringsSep " " lib.escapeShellArg staticV4Ips} "
-      dyn_dir="/run/ftcp-tcx"
-      ${lib.concatMapStringsSep "\n" (cn: ''
-        cn=${lib.escapeShellArg cn}
-        dyn_file="$dyn_dir/dyn-$cn"
-        old_ip=""
+      dyn_file="/run/ftcp-tcx/dyn-peers"
+      target_orgs=${lib.escapeShellArg (lib.concatStringsSep " " cfg.dynamicPeerOrgs)}
+      new_ips="$(printf '%s\n' "$sa_dump" | awk -v org_list="$target_orgs" '
+        BEGIN {
+          q = sprintf("%c", 39)
+          n = split(org_list, arr, " ")
+          for (i = 1; i <= n; i++) if (arr[i] != "") want[arr[i]] = 1
+          sa_id = 0
+        }
+        /^[A-Za-z0-9_-]+: #[0-9]+.*ESTABLISHED/ {
+          id = $2; sub(/^#/, "", id); sub(/,.*$/, "", id); sa_id = id + 0
+        }
+        /^  remote / {
+          if (index($0, q) == 0) next
+          if (!match($0, /@ [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\[/)) next
+          ip = substr($0, RSTART + 2, RLENGTH - 3)
+          s1 = index($0, q)
+          rest = substr($0, s1 + 1)
+          s2 = index(rest, q)
+          if (s2 == 0) next
+          dn = substr(rest, 1, s2 - 1)
+          org = ""; cn = ""
+          m = split(dn, parts, ",")
+          for (j = 1; j <= m; j++) {
+            p = parts[j]
+            sub(/^ +/, "", p); sub(/ +$/, "", p)
+            if (p ~ /^O=/) org = substr(p, 3)
+            else if (p ~ /^CN=/) cn = substr(p, 4)
+          }
+          if (org == "" || !(org in want) || cn == "") next
+          k = org "/" cn
+          if (!(k in best_id) || sa_id >= best_id[k]) {
+            best_id[k] = sa_id
+            best_ip[k] = ip
+          }
+        }
+        END {
+          for (k in best_ip) {
+            ip = best_ip[k]
+            if (!(ip in seen)) { seen[ip] = 1; print ip }
+          }
+        }
+      ' | sort -u)"
+      if [ -n "$new_ips" ]; then
+        old_ips=""
         if [ -r "$dyn_file" ]; then
-          read -r old_ip <"$dyn_file" || old_ip=""
+          old_ips="$(cat "$dyn_file" || true)"
         fi
-        new_ip="$(printf '%s\n' "$sa_dump" | awk -v target_cn="$cn" '
-          BEGIN { q = sprintf("%c", 39); best_id = -1; best_ip = ""; sa_id = 0 }
-          /^[A-Za-z0-9_-]+: #[0-9]+.*ESTABLISHED/ {
-            id = $2; sub(/^#/, "", id); sub(/,.*$/, "", id); sa_id = id + 0
-          }
-          /^  remote / {
-            if (index($0, q) > 0 && $0 ~ ("(, |" q ")CN=" target_cn "(,|" q ")")) {
-              if (match($0, /@ [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\[/)) {
-                ip = substr($0, RSTART + 2, RLENGTH - 3)
-                if (sa_id >= best_id) { best_id = sa_id; best_ip = ip }
-              }
-            }
-          }
-          END { if (best_ip != "") print best_ip }
-        ')"
-        if [ -n "$new_ip" ] && [ "$new_ip" != "$old_ip" ]; then
-          if ftcp-tcx add ${pinDir} "$new_ip" ${toString cfg.localPort}; then
-            printf '%s\n' "$new_ip" >"$dyn_file.tmp" && mv -f "$dyn_file.tmp" "$dyn_file"
-            if [ -n "$old_ip" ]; then
-              case "$static_ips" in
-                *" $old_ip "*) ;;
-                *)
-                  in_use=0
-                  for f in "$dyn_dir"/dyn-*; do
-                    [ -r "$f" ] || continue
-                    [ "$f" = "$dyn_file" ] && continue
-                    read -r other_ip <"$f" || other_ip=""
-                    if [ "$other_ip" = "$old_ip" ]; then in_use=1; break; fi
-                  done
-                  if [ "$in_use" -eq 0 ]; then
-                    ftcp-tcx del ${pinDir} "$old_ip" ${toString cfg.localPort} || true
-                  fi
-                  ;;
-              esac
-            fi
-          fi
-        fi
-      '') cfg.dynamicPeerCNs}
+        new_ips_pad=" $(printf '%s' "$new_ips" | tr '\n' ' ') "
+        old_ips_pad=" $(printf '%s' "$old_ips" | tr '\n' ' ') "
+        applied=""
+        for ip in $new_ips; do
+          case "$static_ips" in
+            *" $ip "*) continue ;;
+          esac
+          case "$old_ips_pad" in
+            *" $ip "*) applied="$applied$ip"$'\n' ;;
+            *)
+              if ftcp-tcx add ${pinDir} "$ip" ${toString cfg.localPort}; then
+                applied="$applied$ip"$'\n'
+              fi
+              ;;
+          esac
+        done
+        for ip in $old_ips; do
+          case "$static_ips" in
+            *" $ip "*) continue ;;
+          esac
+          case "$new_ips_pad" in
+            *" $ip "*) ;;
+            *) ftcp-tcx del ${pinDir} "$ip" ${toString cfg.localPort} || true ;;
+          esac
+        done
+        printf '%s' "$applied" >"$dyn_file.tmp" && mv -f "$dyn_file.tmp" "$dyn_file"
+      fi
     fi
   '';
 
   dynRuntimeInputs =
     lib.optionals (cfg.srcIpv4 == null) [ pkgs.iproute2 pkgs.gawk pkgs.coreutils ]
-    ++ lib.optionals (cfg.dynamicPeerCNs != [ ]) [ pkgs.gawk pkgs.coreutils config.services.strongswan-swanctl.package ];
+    ++ lib.optionals (cfg.dynamicPeerOrgs != [ ]) [ pkgs.gawk pkgs.coreutils config.services.strongswan-swanctl.package ];
 
   stopScript = pkgs.writeShellApplication {
     name = "ftcp-tcx-stop";
@@ -223,7 +252,7 @@ let
         "ftcp-tcx add ${pinDir} ${lib.escapeShellArg p.ip} ${toString p.port}"
       ) cfg.peers}
       ${setupXtChecksum}
-      rm -f /run/ftcp-tcx/dyn-* /run/ftcp-tcx/state
+      rm -f /run/ftcp-tcx/dyn-peers /run/ftcp-tcx/dyn-* /run/ftcp-tcx/state
       ${resolveSrc4}
       ${syncDynamicPeers}
       ftcp-tcx ensure ${pinDir} ${ifArg} "$src4" ${src6Arg} ${toString cfg.localPort} 0 ${toString cfg.keepaliveEveryTicks} ${stateFile} || true
@@ -315,10 +344,10 @@ in
       description = "Local IPv4 source address used by ftcp-tcx ensure raw SYN/ACK probes. When null, auto-detected from interface at runtime.";
     };
 
-    dynamicPeerCNs = lib.mkOption {
+    dynamicPeerOrgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "IKE peer common names (e.g. dynamic peers) whose IPv4 address is refreshed dynamically from swanctl --list-sas.";
+      description = "IKE peer organizations (e.g. config.services.gravity.ownOrgs) whose ESTABLISHED IPv4 SAs are discovered dynamically from swanctl --list-sas, keeping the newest SA per (O, CN).";
     };
 
     srcIpv6 = lib.mkOption {
@@ -377,16 +406,16 @@ in
         message = "services.ftcp-tcx.localPort must be in 1..65535";
       }
       {
-        assertion = cfg.peers != [ ] || cfg.dynamicPeerCNs != [ ];
-        message = "services.ftcp-tcx.peers or dynamicPeerCNs must not both be empty when enabled";
+        assertion = cfg.peers != [ ] || cfg.dynamicPeerOrgs != [ ];
+        message = "services.ftcp-tcx.peers or dynamicPeerOrgs must not both be empty when enabled";
       }
       {
-        assertion = builtins.length cfg.peers + builtins.length cfg.dynamicPeerCNs <= 64;
-        message = "services.ftcp-tcx supports at most 64 peers (FTCP_MAX_PEERS)";
+        assertion = builtins.length cfg.peers <= 64;
+        message = "services.ftcp-tcx supports at most 64 static peers (FTCP_MAX_PEERS)";
       }
       {
-        assertion = builtins.all (cn: builtins.match "[A-Za-z0-9._-]+" cn != null) cfg.dynamicPeerCNs;
-        message = "services.ftcp-tcx.dynamicPeerCNs entries must match [A-Za-z0-9._-]+";
+        assertion = builtins.all (o: builtins.match "[A-Za-z0-9._-]+" o != null) cfg.dynamicPeerOrgs;
+        message = "services.ftcp-tcx.dynamicPeerOrgs entries must match [A-Za-z0-9._-]+";
       }
       {
         assertion = builtins.all (p: isIpv4Str p.ip || isIpv6Str p.ip) cfg.peers;
