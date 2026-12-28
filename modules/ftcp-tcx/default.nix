@@ -133,7 +133,7 @@ let
       '';
 
   syncDynamicPeers = lib.optionalString (cfg.dynamicPeerOrgs != [ ]) ''
-    sa_dump="$(swanctl --list-sas 2>/dev/null || true)"
+    sa_dump="$(timeout 3 swanctl --list-sas 2>/dev/null || true)"
     if [ -n "$sa_dump" ]; then
       static_ips=" ${lib.concatMapStringsSep " " lib.escapeShellArg staticV4Ips} "
       dyn_file="/run/ftcp-tcx/dyn-peers"
@@ -272,7 +272,9 @@ let
         esac
       fi
       ${resolveSrc4}
-      ${syncDynamicPeers}
+      if [ "$tick" -eq 0 ]; then
+        ${syncDynamicPeers}
+      fi
       rc=0
       ftcp-tcx ensure ${pinDir} ${ifArg} "$src4" ${src6Arg} ${toString cfg.localPort} "$tick" ${toString cfg.keepaliveEveryTicks} ${stateFile} || rc=$?
       tick=$(( (tick + 1) % ${toString cfg.keepaliveEveryTicks} ))
@@ -474,6 +476,7 @@ in
       unitConfig.ConditionPathExists = "${pinDir}/ftcp_peers";
       serviceConfig = {
         Type = "oneshot";
+        TimeoutStartSec = "15s";
         ExecStart = "${ensureScript}/bin/ftcp-tcx-ensure";
         RuntimeDirectory = "ftcp-tcx";
         RuntimeDirectoryPreserve = "yes";
