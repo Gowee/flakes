@@ -206,6 +206,26 @@
     };
   };
 
+  # ── FakeTCP (IPv4-only, Aliyun CDT + own-org peers) ───────────────────────────
+  services.ftcp-tcx = {
+    enable = true;
+    interface = "eth0";
+    localPort = 13000;
+    maxOuterMtu = 1500;
+    ingressMode = "xdp";
+    strictIngress = false;
+    trackAck = true;
+    useXtChecksum = false;
+    srcIpv4 = "216.23.121.85";
+    peers = [
+      { ip = "8.211.136.97"; port = 13000; } # tyo3
+      { ip = "47.91.24.22"; port = 13000; } # tyo4
+      { ip = "47.91.3.119"; port = 13000; } # tyo5
+      { ip = "8.216.110.61"; port = 13000; } # tyo6
+    ];
+    dynamicPeerCNs = [ ];
+  };
+
   # ── Network ────────────────────────────────────────────────────────────
   networking.firewall.enable = false;
   systemd.network.enable = true;

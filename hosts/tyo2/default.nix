@@ -7,6 +7,7 @@
     self.nixosModules.hysteria2
     self.nixosModules.shadowsocks
     self.nixosModules.gravity
+    self.nixosModules.ftcp-tcx
     self.nixosModules.common
     self.nixosModules.beszel
     self.nixosModules.keywa-pin

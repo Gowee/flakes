@@ -119,8 +119,75 @@ let
   '';
 
   ifArg = lib.escapeShellArg cfg.interface;
-  src4Arg = if cfg.srcIpv4 != null then lib.escapeShellArg cfg.srcIpv4 else "-";
   src6Arg = if cfg.srcIpv6 != null then lib.escapeShellArg cfg.srcIpv6 else "-";
+  staticV4Ips = map (p: p.ip) v4Peers;
+  stateFile = "/run/ftcp-tcx/state";
+
+  resolveSrc4 =
+    if cfg.srcIpv4 != null then
+      ''src4=${lib.escapeShellArg cfg.srcIpv4}''
+    else
+      ''
+        src4="$(ip -4 -o addr show dev ${ifArg} scope global | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)"
+        [ -n "$src4" ] || src4="-"
+      '';
+
+  syncDynamicPeers = lib.optionalString (cfg.dynamicPeerCNs != [ ]) ''
+    sa_dump="$(swanctl --list-sas 2>/dev/null || true)"
+    if [ -n "$sa_dump" ]; then
+      static_ips=" ${lib.concatMapStringsSep " " lib.escapeShellArg staticV4Ips} "
+      dyn_dir="/run/ftcp-tcx"
+      ${lib.concatMapStringsSep "\n" (cn: ''
+        cn=${lib.escapeShellArg cn}
+        dyn_file="$dyn_dir/dyn-$cn"
+        old_ip=""
+        if [ -r "$dyn_file" ]; then
+          read -r old_ip <"$dyn_file" || old_ip=""
+        fi
+        new_ip="$(printf '%s\n' "$sa_dump" | awk -v target_cn="$cn" '
+          BEGIN { q = sprintf("%c", 39); best_id = -1; best_ip = ""; sa_id = 0 }
+          /^[A-Za-z0-9_-]+: #[0-9]+.*ESTABLISHED/ {
+            id = $2; sub(/^#/, "", id); sub(/,.*$/, "", id); sa_id = id + 0
+          }
+          /^  remote / {
+            if (index($0, q) > 0 && $0 ~ ("(, |" q ")CN=" target_cn "(,|" q ")")) {
+              if (match($0, /@ [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\[/)) {
+                ip = substr($0, RSTART + 2, RLENGTH - 3)
+                if (sa_id >= best_id) { best_id = sa_id; best_ip = ip }
+              }
+            }
+          }
+          END { if (best_ip != "") print best_ip }
+        ')"
+        if [ -n "$new_ip" ] && [ "$new_ip" != "$old_ip" ]; then
+          if ftcp-tcx add ${pinDir} "$new_ip" ${toString cfg.localPort}; then
+            printf '%s\n' "$new_ip" >"$dyn_file.tmp" && mv -f "$dyn_file.tmp" "$dyn_file"
+            if [ -n "$old_ip" ]; then
+              case "$static_ips" in
+                *" $old_ip "*) ;;
+                *)
+                  in_use=0
+                  for f in "$dyn_dir"/dyn-*; do
+                    [ -r "$f" ] || continue
+                    [ "$f" = "$dyn_file" ] && continue
+                    read -r other_ip <"$f" || other_ip=""
+                    if [ "$other_ip" = "$old_ip" ]; then in_use=1; break; fi
+                  done
+                  if [ "$in_use" -eq 0 ]; then
+                    ftcp-tcx del ${pinDir} "$old_ip" ${toString cfg.localPort} || true
+                  fi
+                  ;;
+              esac
+            fi
+          fi
+        fi
+      '') cfg.dynamicPeerCNs}
+    fi
+  '';
+
+  dynRuntimeInputs =
+    lib.optionals (cfg.srcIpv4 == null) [ pkgs.iproute2 pkgs.gawk pkgs.coreutils ]
+    ++ lib.optionals (cfg.dynamicPeerCNs != [ ]) [ pkgs.gawk pkgs.coreutils config.services.strongswan-swanctl.package ];
 
   stopScript = pkgs.writeShellApplication {
     name = "ftcp-tcx-stop";
@@ -139,7 +206,7 @@ let
 
   startScript = pkgs.writeShellApplication {
     name = "ftcp-tcx-start";
-    runtimeInputs = [ ftcpPkg ] ++ lib.optionals cfg.useXtChecksum [ pkgs.iptables ];
+    runtimeInputs = [ ftcpPkg ] ++ dynRuntimeInputs ++ lib.optionals cfg.useXtChecksum [ pkgs.iptables ];
     text = ''
       cleanup() {
         rc=$?
@@ -156,13 +223,16 @@ let
         "ftcp-tcx add ${pinDir} ${lib.escapeShellArg p.ip} ${toString p.port}"
       ) cfg.peers}
       ${setupXtChecksum}
-      ftcp-tcx ensure ${pinDir} ${ifArg} ${src4Arg} ${src6Arg} ${toString cfg.localPort} 0 ${toString cfg.keepaliveEveryTicks} || true
+      rm -f /run/ftcp-tcx/dyn-* /run/ftcp-tcx/state
+      ${resolveSrc4}
+      ${syncDynamicPeers}
+      ftcp-tcx ensure ${pinDir} ${ifArg} "$src4" ${src6Arg} ${toString cfg.localPort} 0 ${toString cfg.keepaliveEveryTicks} ${stateFile} || true
     '';
   };
 
   ensureScript = pkgs.writeShellApplication {
     name = "ftcp-tcx-ensure";
-    runtimeInputs = [ ftcpPkg pkgs.coreutils ];
+    runtimeInputs = [ ftcpPkg pkgs.coreutils ] ++ dynRuntimeInputs;
     text = ''
       tick_file="/run/ftcp-tcx/tick"
       tick=0
@@ -172,8 +242,10 @@ let
           ""|*[!0-9]*) tick=0 ;;
         esac
       fi
+      ${resolveSrc4}
+      ${syncDynamicPeers}
       rc=0
-      ftcp-tcx ensure ${pinDir} ${ifArg} ${src4Arg} ${src6Arg} ${toString cfg.localPort} "$tick" ${toString cfg.keepaliveEveryTicks} || rc=$?
+      ftcp-tcx ensure ${pinDir} ${ifArg} "$src4" ${src6Arg} ${toString cfg.localPort} "$tick" ${toString cfg.keepaliveEveryTicks} ${stateFile} || rc=$?
       tick=$(( (tick + 1) % ${toString cfg.keepaliveEveryTicks} ))
       printf '%s\n' "$tick" >"$tick_file"
       exit "$rc"
@@ -240,7 +312,13 @@ in
     srcIpv4 = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Local IPv4 source address used by ftcp-tcx ensure raw SYN/ACK probes.";
+      description = "Local IPv4 source address used by ftcp-tcx ensure raw SYN/ACK probes. When null, auto-detected from interface at runtime.";
+    };
+
+    dynamicPeerCNs = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "IKE peer common names (e.g. dynamic peers) whose IPv4 address is refreshed dynamically from swanctl --list-sas.";
     };
 
     srcIpv6 = lib.mkOption {
@@ -299,20 +377,24 @@ in
         message = "services.ftcp-tcx.localPort must be in 1..65535";
       }
       {
-        assertion = cfg.peers != [ ];
-        message = "services.ftcp-tcx.peers must not be empty when enabled";
+        assertion = cfg.peers != [ ] || cfg.dynamicPeerCNs != [ ];
+        message = "services.ftcp-tcx.peers or dynamicPeerCNs must not both be empty when enabled";
       }
       {
-        assertion = builtins.length cfg.peers <= 64;
+        assertion = builtins.length cfg.peers + builtins.length cfg.dynamicPeerCNs <= 64;
         message = "services.ftcp-tcx supports at most 64 peers (FTCP_MAX_PEERS)";
+      }
+      {
+        assertion = builtins.all (cn: builtins.match "[A-Za-z0-9._-]+" cn != null) cfg.dynamicPeerCNs;
+        message = "services.ftcp-tcx.dynamicPeerCNs entries must match [A-Za-z0-9._-]+";
       }
       {
         assertion = builtins.all (p: isIpv4Str p.ip || isIpv6Str p.ip) cfg.peers;
         message = "services.ftcp-tcx.peers entries must be valid IPv4 or IPv6 literals";
       }
       {
-        assertion = v4Peers == [ ] || (cfg.srcIpv4 != null && isIpv4Str cfg.srcIpv4);
-        message = "services.ftcp-tcx.srcIpv4 must be a valid IPv4 literal when IPv4 peers are configured";
+        assertion = cfg.srcIpv4 == null || isIpv4Str cfg.srcIpv4;
+        message = "services.ftcp-tcx.srcIpv4 must be null (auto) or a valid IPv4 literal";
       }
       {
         assertion = v6Peers == [ ] || (cfg.srcIpv6 != null && isIpv6Str cfg.srcIpv6);
@@ -353,7 +435,7 @@ in
         ExecReload = "${reloadXtScript}/bin/ftcp-tcx-reload-xt";
         ExecStop = "${stopScript}/bin/ftcp-tcx-stop";
         RuntimeDirectory = "ftcp-tcx";
-        RuntimeDirectoryPreserve = "restart";
+        RuntimeDirectoryPreserve = "yes";
       };
     };
 

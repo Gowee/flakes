@@ -6,7 +6,7 @@
 //   ftcp_tcx_ctl add    <pin_dir> <peer_ip> <peer_port>
 //   ftcp_tcx_ctl del    <pin_dir> <peer_ip> <peer_port>
 //   ftcp_tcx_ctl status <pin_dir>
-//   ftcp_tcx_ctl ensure <pin_dir> <ifname|-> <src_ip4|-> <src_ip6|-> <local_port> <tick> <keepalive_every>
+//   ftcp_tcx_ctl ensure <pin_dir> <ifname|-> <src_ip4|-> <src_ip6|-> <local_port> <tick> <keepalive_every> [state_file]
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <bpf/bpf.h>
@@ -587,7 +587,7 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "ensure")) {
 		if (argc < 8) {
-			fprintf(stderr, "ensure pin_dir ifname|- src_ip4|- src_ip6|- local_port tick [keepalive_every]\n");
+			fprintf(stderr, "ensure pin_dir ifname|- src_ip4|- src_ip6|- local_port tick [keepalive_every] [state_file]\n");
 			return 2;
 		}
 		const char *ifname = argv[3];
@@ -602,10 +602,61 @@ int main(int argc, char **argv)
 		int keepalive_every = (argc >= 9) ? atoi(argv[8]) : 5;
 		if (keepalive_every <= 0)
 			keepalive_every = 5;
+		const char *state_file = (argc >= 10 && strcmp(argv[9], "-") != 0) ? argv[9] : NULL;
 
 		int pfd = open_map(argv[2], "ftcp_peers");
 		if (pfd < 0)
 			return 1;
+
+		/* Read track_ack from ftcp_cfg so fake-EST self-heal only runs when peer_seq is tracked. */
+		int track_ack = 0;
+		int cfd = open_map(argv[2], "ftcp_cfg");
+		if (cfd >= 0) {
+			uint32_t k0 = 0;
+			struct ftcp_cfg_val cfg = {0};
+			if (bpf_map_lookup_elem(cfd, &k0, &cfg) == 0)
+				track_ack = (cfg.track_ack != 0);
+			close(cfd);
+		}
+
+		struct ensure_hist {
+			struct peer_key key;
+			uint64_t tx_pkts;
+			uint32_t peer_seq;
+			uint64_t ctrl_rx;
+			int stale_ticks;
+		};
+		const int max_hist = 128;
+		const int stale_limit = 6; /* 6 * 5s = 30s (> 25s peer keepalive) */
+		struct ensure_hist prev_hist[128];
+		struct ensure_hist next_hist[128];
+		int n_prev = 0, n_next = 0;
+		if (state_file && track_ack) {
+			FILE *fp = fopen(state_file, "r");
+			if (fp) {
+				int fam = 0, stale = 0;
+				unsigned int pport = 0, pseq = 0;
+				unsigned long long txp = 0, crx = 0;
+				char ipbuf[INET6_ADDRSTRLEN];
+				while (n_prev < max_hist &&
+				       fscanf(fp, "%d %63s %u %llu %x %llu %d",
+					      &fam, ipbuf, &pport, &txp, &pseq, &crx, &stale) == 7) {
+					struct ensure_hist *h = &prev_hist[n_prev];
+					memset(h, 0, sizeof(*h));
+					h->key.family = (uint8_t)fam;
+					h->key.port = htons((uint16_t)pport);
+					int af = (fam == FTCP_AF_INET6) ? AF_INET6 : AF_INET;
+					if (inet_pton(af, ipbuf, h->key.addr) == 1) {
+						h->tx_pkts = (uint64_t)txp;
+						h->peer_seq = (uint32_t)pseq;
+						h->ctrl_rx = (uint64_t)crx;
+						h->stale_ticks = stale;
+						n_prev++;
+					}
+				}
+				fclose(fp);
+			}
+		}
 
 		int rc = 0;
 		struct peer_key key = {0}, next = {0};
@@ -615,6 +666,52 @@ int main(int argc, char **argv)
 			if (bpf_map_lookup_elem(pfd, &next, &v) == 0) {
 				char ipbuf[INET6_ADDRSTRLEN] = "";
 				fmt_peer_ip(&next, ipbuf, sizeof(ipbuf));
+
+				int new_stale = 0;
+				if (state_file && track_ack && v.state == FTCP_STATE_EST) {
+					for (int i = 0; i < n_prev; i++) {
+						if (memcmp(&prev_hist[i].key, &next, sizeof(next)) == 0) {
+							if (v.tx_pkts > prev_hist[i].tx_pkts &&
+							    v.peer_seq == prev_hist[i].peer_seq &&
+							    v.ctrl_rx == prev_hist[i].ctrl_rx)
+								new_stale = prev_hist[i].stale_ticks + 1;
+							break;
+						}
+					}
+					if (new_stale >= stale_limit) {
+						/* Re-lookup immediately to shrink race with egress atomics / ingress tracking. */
+						struct peer_val fresh = {0};
+						if (bpf_map_lookup_elem(pfd, &next, &fresh) == 0 &&
+						    fresh.state == FTCP_STATE_EST &&
+						    fresh.peer_seq == v.peer_seq &&
+						    fresh.ctrl_rx == v.ctrl_rx) {
+							fresh.state = FTCP_STATE_NONE;
+							if (bpf_map_update_elem(pfd, &next, &fresh, BPF_EXIST) == 0) {
+								v = fresh;
+								new_stale = 0;
+								printf("STALE_DOWNGRADE %s %s:%u tx=%llu peer_seq=0x%08x ctrl_rx=%llu\n",
+								       next.family == FTCP_AF_INET6 ? "v6" : "v4",
+								       ipbuf, ntohs(next.port),
+								       (unsigned long long)v.tx_pkts,
+								       v.peer_seq,
+								       (unsigned long long)v.ctrl_rx);
+							} else {
+								perror("stale downgrade map_update");
+							}
+						} else {
+							new_stale = 0;
+						}
+					}
+				}
+				if (state_file && track_ack && n_next < max_hist) {
+					next_hist[n_next].key = next;
+					next_hist[n_next].tx_pkts = v.tx_pkts;
+					next_hist[n_next].peer_seq = v.peer_seq;
+					next_hist[n_next].ctrl_rx = v.ctrl_rx;
+					next_hist[n_next].stale_ticks = new_stale;
+					n_next++;
+				}
+
 				int need_syn = (v.state != FTCP_STATE_EST);
 				int need_ack = (!need_syn && (tick % keepalive_every == 0));
 				if (need_syn || need_ack) {
@@ -637,6 +734,29 @@ int main(int argc, char **argv)
 			}
 			key = next;
 			has_prev = 1;
+		}
+		if (state_file && track_ack) {
+			char tmp[512];
+			if (snprintf(tmp, sizeof(tmp), "%s.tmp", state_file) < (int)sizeof(tmp)) {
+				FILE *fp = fopen(tmp, "w");
+				if (fp) {
+					for (int i = 0; i < n_next; i++) {
+						char ipbuf[INET6_ADDRSTRLEN] = "";
+						fmt_peer_ip(&next_hist[i].key, ipbuf, sizeof(ipbuf));
+						fprintf(fp, "%d %s %u %llu %x %llu %d\n",
+							next_hist[i].key.family, ipbuf,
+							ntohs(next_hist[i].key.port),
+							(unsigned long long)next_hist[i].tx_pkts,
+							next_hist[i].peer_seq,
+							(unsigned long long)next_hist[i].ctrl_rx,
+							next_hist[i].stale_ticks);
+					}
+					if (fclose(fp) == 0)
+						rename(tmp, state_file);
+					else
+						unlink(tmp);
+				}
+			}
 		}
 		close(pfd);
 		return rc;

@@ -865,12 +865,10 @@ int ftcp_xdp_ingress(struct xdp_md *ctx)
 		return XDP_DROP;
 	}
 
-	/* RST: ignore state transition (avoid accidental fail-open burst on spoofed/stale RST). */
-	if (flags & 0x04) {
-		if (val)
-			__sync_fetch_and_add(&val->ctrl_rx, 1);
+	/* RST: drop without state change or ctrl_rx bump (peer kernel RSTs on unloaded
+	 * FakeTCP must not look like peer liveness to ensure's fake-EST self-heal). */
+	if (flags & 0x04)
 		return XDP_DROP;
-	}
 
 	return XDP_PASS;
 }
@@ -1165,11 +1163,9 @@ int ftcp_tcx_ingress(struct __sk_buff *skb)
 		return TCX_DROP;
 	}
 
-	if (flags & 0x04) {
-		if (val)
-			__sync_fetch_and_add(&val->ctrl_rx, 1);
+	/* RST: drop without state change or ctrl_rx bump (see XDP handler). */
+	if (flags & 0x04)
 		return TCX_DROP;
-	}
 
 	return TCX_NEXT;
 }
