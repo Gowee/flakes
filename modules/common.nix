@@ -1,6 +1,31 @@
 { config, lib, pkgs, ... }:
 let
   cfg = config.modules.common;
+  hasPersist = config.environment ? persistence && config.environment.persistence != { };
+  sopsKeyFile = config.sops.age.keyFile or null;
+  sopsExclude = lib.optionalString (sopsKeyFile != null && lib.hasPrefix "/persist/" sopsKeyFile)
+    "--exclude=${lib.escapeShellArg (lib.removePrefix "/persist/" sopsKeyFile)}";
+  persistBackupStream = pkgs.writeShellScript "persist-backup-stream" ''
+    set -euo pipefail
+    exec 9>/run/persist-backup.lock
+    ${pkgs.util-linux}/bin/flock -x 9
+    SNAP="/persist/.backup-snap"
+    if ${pkgs.btrfs-progs}/bin/btrfs subvolume show "$SNAP" >/dev/null 2>&1; then
+      ${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$SNAP" >/dev/null 2>&1 || true
+    elif [ -e "$SNAP" ]; then
+      ${pkgs.coreutils}/bin/rm -rf "$SNAP"
+    fi
+    ${pkgs.btrfs-progs}/bin/btrfs subvolume snapshot -r /persist "$SNAP" >/dev/null
+    trap '${pkgs.btrfs-progs}/bin/btrfs subvolume delete "$SNAP" >/dev/null 2>&1 || true' EXIT
+    ${pkgs.gnutar}/bin/tar --use-compress-program="${pkgs.zstd}/bin/zstd" --numeric-owner --acls --xattrs -cf - -C "$SNAP" \
+      --exclude-tag-all=.nobackup \
+      --exclude='.backup-snap' \
+      ${sopsExclude} \
+      --exclude='var/log/journal/*' \
+      --exclude='var/cache/*' \
+      --exclude='var/lib/systemd/coredump/*' \
+      .
+  '';
 in
 {
   options.modules.common = {
@@ -31,6 +56,10 @@ in
     ] ++ lib.optionals (!cfg.minimal) [
       nmap
       vim
+    ];
+
+    users.users.root.openssh.authorizedKeys.keys = lib.mkIf hasPersist [
+      ''restrict,command="${persistBackupStream}" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPi5creQEGfOdStDhCF2eKCVaWcSLycuptTvE0lO0DS9 persist-backup''
     ];
 
     boot.kernelPackages = pkgs.linuxPackages_latest;

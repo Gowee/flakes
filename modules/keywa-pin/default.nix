@@ -272,7 +272,8 @@ in
     boot.initrd.network.ssh = {
       enable = true;
       port = 22;
-      authorizedKeys = cfg.sshAuthorizedKeys;
+      # Never authorize restricted runtime forced-command keys inside initrd.
+      authorizedKeys = builtins.filter (k: !(lib.hasPrefix "restrict," k)) cfg.sshAuthorizedKeys;
       hostKeys = [ initrdSshHostKey ];
     };
     boot.initrd.systemd.services."emergency.service".enable = false;
