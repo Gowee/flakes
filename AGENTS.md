@@ -303,6 +303,14 @@ ssh root@nah0.rua.st 'systemctl start telegram-user-tracker.service'
 - **Reload order is load-bearing:** `systemd.services.gravity-ipsec` `reload` must stay **`ranet up` → `prune-stale-sas.sh` → conditional second `ranet up` (only if ≥1 SA was pruned)**. Do not move pruning before the first `ranet up`, or it compares against the previous 15-minute cycle's IPs.
 - Safe dry-run check: `bash modules/gravity/prune-stale-sas.sh --dry-run`.
 
+### FakeTCP (`ftcp-tcx`) `partial_skip` on idle peers
+
+With `useXtChecksum = false`, `ftcp-tcx status` commonly shows high `partial_skip` / `failopen` ratios (e.g. `~45%` of incremental `tx`) on idle peers while active peers stay near `0`:
+
+- **Expected cause:** Userspace `charon` sends IKEv2 `INFORMATIONAL` (DPD) packets (`61 B` UDP with `0000 0000` Non-ESP marker) via a regular UDP socket. On NICs with TX checksum offload (e.g. `virtio_net` on `tyo2`), those packets reach TCX egress as `CHECKSUM_PARTIAL`, so the pure-BPF oracle intentionally fail-opens as plain UDP (`partial_skip` + `failopen`).
+- **Why active peers look clean:** Continuous ESP-in-UDP data goes through `xfrm_output()` (software checksum, `CHECKSUM_NONE` + `uh->check = 0`) and suppresses `charon`'s idle DPD probes (RFC 7296). Interfaces without TX checksum offload (e.g. L3 PPP) also report `partial_skip = 0` because UDP checksums are already computed before TCX egress.
+- **No action needed:** Only watch for `tx_csum_err > 0` or unexpected `tx_mtu_skip` / `tx_gso_skip` on active data paths. Enabling `useXtChecksum = true` just to wrap a handful of `61 B` DPD probes is not worth the extra kernel modules / reboot cost.
+
 ### Force-push safety
 
 Before `--force-with-lease`, check `git log @{u}..HEAD` to confirm you're not about to clobber a peer's push.
