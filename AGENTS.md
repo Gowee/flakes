@@ -34,6 +34,7 @@ modules/
   default.nix           # nixosModules registry — every shared module is exported here
   common.nix            # base config imported by every active host (packages, vnstat, etc.)
   aliyun-cdt.nix        # shared baseline for Aliyun CDT ECS hosts (tyo3, tyo4, tyo5, tyo6)
+  cachix-agent/         # Cachix Deploy agent + deploy-aliyun.sh helper (tyo3-tyo6, workspace `aliyun`)
   gravity/              # gravity overlay network + SRv6 + IPsec (most complex module)
   shadowsocks/, hysteria2/, telegraf/, beszel/, traffic-cap/, cachix.nix, nix-maintenance.nix, config-revision.nix
   keywa-pin/            # LUKS key fetch from keywa + initrd SSH recovery (tyo2 only)
@@ -56,6 +57,7 @@ Colmena `keys."sops.key".keyCommand` prefers per-host age keys (`$HOME/.config/s
 | Path | Decryptable by |
 |---|---|
 | `hosts/<host>/.*` | `primary` + `<host>` |
+| `modules/cachix-agent/.*` | `primary` + `tyo3`–`tyo6` |
 | `modules/.*` | `primary` + all host keys |
 
 Operational keys live at `~/.config/sops/age/${host}-key.txt`. Colmena's keyCommand falls back to `~/.config/sops/age/keys.txt` if a per-host key is missing.
@@ -110,14 +112,22 @@ Existing places this matters: `gravity-srv6.service` and `gravity-ipsec.service`
 ### Deploy
 
 ```bash
-# One host
+# Non-Aliyun hosts (or one-time bootstrap for a new Aliyun host)
 nix run nixpkgs#colmena -- apply --on <hostname>
-
-# All active hosts
 nix run nixpkgs#colmena -- apply
+
+# Aliyun CDT hosts (Cachix Deploy workspace `aliyun`, binary cache `berry.cachix.org`)
+# Auto-loads ~/.config/cachix/activate-token (or $CACHIX_ACTIVATE_TOKEN) and ~/.config/cachix/cachix.dhall.
+# For shared plat_anycast changes, deploy a single canary invocation first.
+nix run --builders "" .#deploy-aliyun -- tyo6
+nix run --builders "" .#deploy-aliyun -- --async tyo3 tyo4 tyo5
 ```
 
-After a switch, systemd re-evaluates unit dependencies — services that gained new `bindsTo`/`after` will only run cleanly after a reboot unless the underlying state is already present. Note that hosts using `keywa-pin` (`tyo2`) or `keywa-sops` (`nium0`) block at boot awaiting Telegram approval, so reboots on those hosts are not unattended.
+- `deploy-aliyun` builds all selected toplevels, pushes to `berry` in one batch, and calls `cachix deploy activate` (passing `CACHIX_ACTIVATE_TOKEN` only to that call). Offline `StopCharging` nodes pull and activate automatically on next boot/reconnect.
+- Flags: `--async` (don't wait on offline agents), `--allow-dirty` (skip clean git tree check).
+- Pass `--builders ""` to keep native `x86_64-linux` builds local instead of sending them to `eu.nixbuild.net`.
+- Avoid racing `colmena apply` and `deploy-aliyun` on `tyo3`–`tyo6`; use `deploy-aliyun` for routine updates once a host is bootstrapped with `cachix-agent` (`tyo4`–`tyo6` done; `tyo3` pending first boot).
+- After a switch, systemd re-evaluates unit dependencies — services that gained new `bindsTo`/`after` will only run cleanly after a reboot unless the underlying state is already present. Note that hosts using `keywa-pin` (`tyo2`) or `keywa-sops` (`nium0`) block at boot awaiting Telegram approval, so reboots on those hosts are not unattended.
 
 ### Recover `gravity-srv6` after a failed start
 
@@ -131,7 +141,7 @@ ssh root@<host> 'ip -6 route delete blackhole default table localsid; systemctl 
 
 1. Create `hosts/${name}/` with `default.nix`, `configuration.nix`, `secrets.yaml` (and `hardware-configuration.nix` if not inheriting a disk-bearing module like `aliyun-cdt`).
 2. Add `${name}` to the `hostNames` list in `flake.nix` (and `luksHosts` if using keywa LUKS).
-3. Add `&${name}` anchor + `creation_rules` block in `.sops.yaml`.
+3. Add `&${name}` anchor + `creation_rules` block in `.sops.yaml` (and add `*${name}` to `modules/cachix-agent/.*` if importing `aliyun-cdt` / `cachix-agent`).
 4. Generate the per-host age key: `age-keygen -o ~/.config/sops/age/${name}-key.txt`.
 5. Run `sops updatekeys -y` on all secrets the host needs, commit, and deploy.
 
