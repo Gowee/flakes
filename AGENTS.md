@@ -15,7 +15,6 @@ Multi-host NixOS configuration using **Nix Flakes**, **Colmena**, **sops-nix**, 
 | `tyo5` | Active | Aliyun CDT Tokyo (`modules/aliyun-cdt.nix`, impermanence `tmpfs /`) |
 | `tyo6` | Active | Aliyun CDT Tokyo (`modules/aliyun-cdt.nix`, impermanence `tmpfs /`) |
 | `pi0` | Active | Local Raspberry Pi 3B (`aarch64-linux`, `pi0.lan`, impermanence `tmpfs /`, `beszel` only, no `gravity`) |
-| `svr1`, `fra0`, `bud0` | Disabled | Commented out in `flake.nix`, dirs retained |
 
 Hostname → targetHost: `${name}.${infraDomain}` where `infraDomain = "rua.st"` (single source of truth in `flake.nix`).
 
@@ -52,7 +51,7 @@ Colmena `keys."sops.key".keyCommand` prefers per-host age keys (`$HOME/.config/s
 
 ## Secrets — sops with per-host keys
 
-`.sops.yaml` declares `*primary` plus per-host age anchors (`*svr1`, `*tyo2`, `*nah0`, `*nium0`, `*tyo3`, `*tyo4`, `*tyo5`, `*tyo6`, `*fra0`, `*nah1`, `*pi0`) and `creation_rules`:
+`.sops.yaml` declares `*primary` plus per-host age anchors (`*tyo2`, `*nah0`, `*nium0`, `*tyo3`, `*tyo4`, `*tyo5`, `*tyo6`, `*nah1`, `*pi0`) and `creation_rules`:
 
 | Path | Decryptable by |
 |---|---|
