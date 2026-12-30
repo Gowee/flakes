@@ -11,10 +11,10 @@ jobs:
     environment: deploy
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
         ref: '${{ inputs.ref }}'
-    - uses: cachix/install-nix-action@v27
+    - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
       with:
         nix_path: nixpkgs=channel:nixos-unstable
     - name: Print nixpkgs version
@@ -23,15 +23,19 @@ jobs:
     #   run: nix-shell -p nixpkgs-fmt --run "nixpkgs-fmt --check ./"
     # - name: "Test build"
     #   run: nix-shell -p colmena --run "colmena build"
-    - uses: shimataro/ssh-key-action@v2
+    - uses: shimataro/ssh-key-action@87a8f067114a8ce263df83e9ed5c849953548bc3 # v2.8.1
       with:
         key: '${{ secrets.SSH_PRIV_KEY }}'
-        known_hosts: ${{ secrets.KNOWN_HOSTS }} # Not secret at all, just make it easier to change
+        known_hosts: '${{ secrets.KNOWN_HOSTS }}' # Not secret at all, just make it easier to change
     - name: Write SOPS key
+      env:
+        SOPS_KEY: '${{ secrets.SOPS_KEY }}'
       run: |
         KEY_PATH=/tmp/sops.key
-        touch $KEY_PATH
-        chmod 0600 $KEY_PATH
-        echo "${{ secrets.SOPS_KEY }}" > $KEY_PATH
+        install -m 0600 /dev/null "$KEY_PATH"
+        printf '%s\n' "$SOPS_KEY" > "$KEY_PATH"
     - name: "Do deploy"
       run: nix-shell -p colmena --run "colmena apply"
+    - name: Cleanup SOPS key
+      if: always()
+      run: rm -f /tmp/sops.key

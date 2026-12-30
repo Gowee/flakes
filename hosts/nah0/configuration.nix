@@ -69,7 +69,7 @@
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICBDijuXohDJEgkv9izzEGJ1vLx/4sSs00aDq3RAI7bj"
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPKJtITC6SV5Og1+G9qNkqbAojHCtuxi+4GKRMMW+yHl" # Actions ENV: deploy
   ];
-  users.users.root.initialHashedPassword = "";
+  users.users.root.hashedPassword = "!";
 
   # List packages installed in system profile. To search, run:
   # $ nix search wget

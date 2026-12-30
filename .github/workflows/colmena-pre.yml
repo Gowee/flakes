@@ -9,13 +9,11 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v3
-      with:
-        ref: '${{ inputs.ref }}'
-    - uses: docker/setup-qemu-action@v3
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+    - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
       with:
         platforms: arm64
-    - uses: cachix/install-nix-action@v27
+    - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
       with:
         nix_path: nixpkgs=channel:nixos-unstable
         extra_nix_config: |
@@ -26,6 +24,6 @@ jobs:
       run: nix-shell -p nixpkgs-fmt --run "nixpkgs-fmt --check ./"
     - name: "Test build"
       run: nix-shell -p colmena --run "colmena build"
-    
-# Ref: 
+
+# Ref:
 #      https://github.com/NickCao/flakes/blob/ca818e5c92b2ab7dca7113b2a2cc598aac3f0baf/.github/workflows/nix.yml

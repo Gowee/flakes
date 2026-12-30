@@ -38,26 +38,16 @@ let
   initrdSshFingerprintScript = pkgs.writeShellScript "initrd-ssh-fingerprint" ''
     echo ""
     echo "============================================================"
-    echo "  INITRD SSH HOST KEY FINGERPRINT (verify before connecting)"
+    echo "  INITRD SSH HOST KEY FINGERPRINTS (ephemeral per boot)"
     echo "============================================================"
-    ${pkgs.openssh}/bin/ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
-    echo "  Key is stable per image — regenerate to change."
+    for pub in /run/initrd-ssh/ssh_host_ed25519_key.pub /run/initrd-ssh/ssh_host_mldsa44_ed25519_key.pub; do
+      if [ -f "$pub" ]; then
+        ${pkgs.openssh}/bin/ssh-keygen -lf "$pub"
+      fi
+    done
+    echo "  Keys are generated in initrd RAM on every boot."
     echo "============================================================"
     echo ""
-  '';
-
-  # Build-time initrd SSH host key. Baked into /nix/store and copied into
-  # the initrd via boot.initrd.secrets. Stable per image — operator verifies
-  # fingerprint once per image (printed to console by initrd-ssh-fingerprint).
-  #
-  # Security note: This key lives in /nix/store, same as any other build-time
-  # secret. Low risk — it's only for ephemeral recovery access during initrd,
-  # not the LUKS volume or persistent data.
-  initrdSshHostKey = pkgs.runCommand "${cfg.secretId}-initrd-ssh-host-key"
-    {
-      nativeBuildInputs = [ pkgs.openssh ];
-    } ''
-    ssh-keygen -t ed25519 -f $out -N ""
   '';
 in
 {
@@ -200,7 +190,7 @@ in
     };
     # Copy the fetch-luks-key script into the initrd CPIO. Without this,
     # the unit's ExecStart path doesn't exist at runtime.
-    boot.initrd.systemd.storePaths = [ fetchLukSKeyScript initrdSshFingerprintScript pkgs.openssh ];
+    boot.initrd.systemd.storePaths = [ fetchLukSKeyScript initrdSshFingerprintScript pkgs.openssh pkgs.coreutils ];
 
     # ╔═════════════════════════════════════════════════════════════════╗
     # ║ RUNTIME: initrd network                                       ║
@@ -258,7 +248,7 @@ in
     # ║ still works for kernel/initrd debugging.                      ║
     # ╚═════════════════════════════════════════════════════════════════╝
     boot.initrd.systemd.services.initrd-ssh-fingerprint = {
-      description = "Print initrd SSH host key fingerprint";
+      description = "Print initrd SSH host key fingerprints";
       wantedBy = [ "sshd.service" ];
       after = [ "sshd.service" ];
       serviceConfig = {
@@ -266,16 +256,28 @@ in
         ExecStart = "${initrdSshFingerprintScript}";
       };
     };
-    # initrd SSH host key: stable per image, generated at build time.
-    # The key is in /nix/store (same as any build-time secret). Low risk —
-    # initrd SSH is ephemeral recovery access only, not the LUKS volume.
     boot.initrd.network.ssh = {
       enable = true;
       port = 22;
       # Never authorize restricted runtime forced-command keys inside initrd.
       authorizedKeys = builtins.filter (k: !(lib.hasPrefix "restrict," k)) cfg.sshAuthorizedKeys;
-      hostKeys = [ initrdSshHostKey ];
+      # Generate ephemeral keys in RAM at boot instead of baking a private key into /nix/store.
+      ignoreEmptyHostKeys = true;
+      hostKeys = [ ];
+      extraConfig = ''
+        HostKey /run/initrd-ssh/ssh_host_ed25519_key
+        HostKey /run/initrd-ssh/ssh_host_mldsa44_ed25519_key
+      '';
     };
+    boot.initrd.systemd.services.sshd.preStart = ''
+      ${pkgs.coreutils}/bin/mkdir -p -m 0700 /run/initrd-ssh
+      if [ ! -f /run/initrd-ssh/ssh_host_ed25519_key ]; then
+        ${pkgs.openssh}/bin/ssh-keygen -q -t ed25519 -N "" -f /run/initrd-ssh/ssh_host_ed25519_key
+      fi
+      if [ ! -f /run/initrd-ssh/ssh_host_mldsa44_ed25519_key ]; then
+        ${pkgs.openssh}/bin/ssh-keygen -q -t mldsa44-ed25519 -N "" -f /run/initrd-ssh/ssh_host_mldsa44_ed25519_key
+      fi
+    '';
     boot.initrd.systemd.services."emergency.service".enable = false;
     boot.initrd.systemd.services."rescue.service".enable = false;
   };

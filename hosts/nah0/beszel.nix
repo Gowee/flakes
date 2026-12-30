@@ -21,9 +21,9 @@ let
     done
     [ "$ready" -eq 1 ]
     AUTH_PAYLOAD=$(${pkgs.jq}/bin/jq -nc --arg id "$USER_EMAIL" --arg pw "$USER_PASSWORD" '{identity: $id, password: $pw}')
-    JWT=$(${pkgs.curl}/bin/curl -sf -X POST "$BASE/api/collections/users/auth-with-password" \
+    JWT=$(printf '%s' "$AUTH_PAYLOAD" | ${pkgs.curl}/bin/curl -sf -X POST "$BASE/api/collections/users/auth-with-password" \
       -H 'Content-Type: application/json' \
-      -d "$AUTH_PAYLOAD" | ${pkgs.jq}/bin/jq -er '.token')
+      --data-binary @- | ${pkgs.jq}/bin/jq -er '.token')
     RESP=$(${pkgs.curl}/bin/curl -sf -H "Authorization: $JWT" \
       "$BASE/api/beszel/universal-token?token=$TOKEN&enable=1&permanent=1")
     ${pkgs.jq}/bin/jq -e --arg t "$TOKEN" '.active == true and .permanent == true and .token == $t' <<<"$RESP" >/dev/null
