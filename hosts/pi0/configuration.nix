@@ -10,7 +10,7 @@
   networking.hostName = "pi0";
   networking.domain = "lan";
   networking.firewall.enable = false;
-  time.timeZone = "Asia/Shanghai";
+  time.timeZone = "Asia/Taipei";
   i18n.supportedLocales = [ "en_US.UTF-8/UTF-8" ];
 
   # ── Bootloader: U-Boot + extlinux on /boot (FAT32 FIRMWARE partition) ───
