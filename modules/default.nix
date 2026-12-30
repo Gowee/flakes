@@ -3,6 +3,7 @@
   shadowsocks = import ./shadowsocks;
   gravity = import ./gravity;
   cachix = import ./cachix.nix;
+  cachix-agent = import ./cachix-agent;
   hysteria2 = import ./hysteria2;
   nix-maintenance = import ./nix-maintenance.nix;
   common = import ./common.nix;

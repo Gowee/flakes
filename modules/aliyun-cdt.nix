@@ -13,6 +13,7 @@
   imports = with specialArgs; [
     (modulesPath + "/profiles/minimal.nix")
     self.nixosModules.cachix
+    self.nixosModules.cachix-agent
     self.nixosModules.gravity
     self.nixosModules.ftcp-tcx
     self.nixosModules.common
@@ -183,6 +184,9 @@
   nix.settings = {
     max-jobs = 0;
     "min-free" = 0;
+    # On btrfs with compress-force=zstd and max-jobs = 0, hardlink dedup adds metadata writes
+    # for little gain; nix.gc handles reclaiming unused store paths (matches pi0).
+    auto-optimise-store = lib.mkForce false;
   };
 
   nix.gc = {

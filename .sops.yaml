@@ -53,6 +53,14 @@ creation_rules:
       - *fra0
       - *nah1
       - *pi0
+  - path_regex: modules/cachix-agent/.*
+    key_groups:
+    - age:
+      - *primary
+      - *tyo3
+      - *tyo4
+      - *tyo5
+      - *tyo6
   - path_regex: modules/.*
     key_groups:
     - age:

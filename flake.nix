@@ -163,6 +163,25 @@
               gravityHosts)
           );
 
+          cachixDeployHosts = builtins.filter
+            (name: self.colmenaHive.nodes.${name}.config.services.cachix-agent.enable or false)
+            hostNames;
+
+          deployAliyun = pkgs.writeShellApplication {
+            name = "deploy-aliyun";
+            runtimeInputs = [
+              pkgs.cachix
+              pkgs.jq
+              pkgs.git
+              pkgs.coreutils
+            ];
+            text = ''
+              export CACHIX_DEPLOY_HOSTS=${nixpkgs.lib.escapeShellArg (builtins.concatStringsSep " " cachixDeployHosts)}
+
+              ${builtins.readFile ./modules/cachix-agent/deploy-aliyun.sh}
+            '';
+          };
+
           gravityFleet = pkgs.writeShellApplication {
             name = "gravity";
             runtimeInputs = [
@@ -198,6 +217,7 @@
             ))
             // {
               gravity = gravityFleet;
+              deploy-aliyun = deployAliyun;
             };
         }
       ) // {
