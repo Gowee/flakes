@@ -161,7 +161,28 @@
     };
   };
 
+  # keywa-sops fetches /run/sops.key after network-online.target, so setupSecretsForUsers
+  # (neededForUsers = true) cannot run during early boot. Apply root_hash after
+  # sops-install-secrets.service succeeds instead.
+  sops.secrets.root_hash = {
+    sopsFile = ./secrets.yaml;
+    restartUnits = [ "set-root-rescue-password.service" ];
+  };
   users.users.root.hashedPassword = "!";
+  systemd.services.set-root-rescue-password = {
+    description = "Apply sops-managed root rescue password hash";
+    after = [ "sops-install-secrets.service" ];
+    requires = [ "sops-install-secrets.service" ];
+    wantedBy = [ "multi-user.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = pkgs.writeShellScript "set-root-rescue-password" ''
+        set -euo pipefail
+        printf 'root:%s\n' "$(${pkgs.coreutils}/bin/cat ${config.sops.secrets.root_hash.path})" \
+          | ${pkgs.shadow}/bin/chpasswd -e
+      '';
+    };
+  };
   users.users.root.openssh.authorizedKeys.keys = [
     "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBOVTLe5ElQ9zegq5F99LWvi4S5YlH5J0tut+Jxwp/FaNZmgSK6uEY7ySu4r/dKn+dwIwHEej152BMZO2/hGjhmw="
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICBDijuXohDJEgkv9izzEGJ1vLx/4sSs00aDq3RAI7bj"

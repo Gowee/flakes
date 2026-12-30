@@ -252,7 +252,11 @@
   # is otherwise interrupted (BIOS, VNC console, etc.).
   systemd.services."debug-shell.service".enable = false;
 
-  users.users.root.hashedPassword = "!";
+  sops.secrets.root_hash = {
+    sopsFile = ./secrets.yaml;
+    neededForUsers = true;
+  };
+  users.users.root.hashedPasswordFile = config.sops.secrets.root_hash.path;
   users.users.root.openssh.authorizedKeys.keys = [
     "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBOVTLe5ElQ9zegq5F99LWvi4S5YlH5J0tut+Jxwp/FaNZmgSK6uEY7ySu4r/dKn+dwIwHEej152BMZO2/hGjhmw="
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICBDijuXohDJEgkv9izzEGJ1vLx/4sSs00aDq3RAI7bj"

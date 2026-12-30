@@ -69,7 +69,11 @@
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICBDijuXohDJEgkv9izzEGJ1vLx/4sSs00aDq3RAI7bj"
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPKJtITC6SV5Og1+G9qNkqbAojHCtuxi+4GKRMMW+yHl" # Actions ENV: deploy
   ];
-  users.users.root.hashedPassword = "!";
+  sops.secrets.root_hash = {
+    sopsFile = ./secrets.yaml;
+    neededForUsers = true;
+  };
+  users.users.root.hashedPasswordFile = config.sops.secrets.root_hash.path;
 
   # List packages installed in system profile. To search, run:
   # $ nix search wget

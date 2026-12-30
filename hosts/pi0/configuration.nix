@@ -109,7 +109,8 @@
 
   # ── Users & SSH ─────────────────────────────────────────────────────────
   users.mutableUsers = false;
-  users.users.root.hashedPassword = "!";
+  # Intended: empty root password for local physical TTY recovery (SSH remains key-only).
+  users.users.root.initialHashedPassword = "";
   users.users.root.openssh.authorizedKeys.keys = [
     "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBOVTLe5ElQ9zegq5F99LWvi4S5YlH5J0tut+Jxwp/FaNZmgSK6uEY7ySu4r/dKn+dwIwHEej152BMZO2/hGjhmw="
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICBDijuXohDJEgkv9izzEGJ1vLx/4sSs00aDq3RAI7bj"
