@@ -311,6 +311,12 @@ With `useXtChecksum = false`, `ftcp-tcx status` commonly shows high `partial_ski
 - **Why active peers look clean:** Continuous ESP-in-UDP data goes through `xfrm_output()` (software checksum, `CHECKSUM_NONE` + `uh->check = 0`) and suppresses `charon`'s idle DPD probes (RFC 7296). Interfaces without TX checksum offload (e.g. L3 PPP) also report `partial_skip = 0` because UDP checksums are already computed before TCX egress.
 - **No action needed:** Only watch for `tx_csum_err > 0` or unexpected `tx_mtu_skip` / `tx_gso_skip` on active data paths. Enabling `useXtChecksum = true` just to wrap a handful of `61 B` DPD probes is not worth the extra kernel modules / reboot cost.
 
+### NixOS `/persist` Pull Backup (`persist-backup-stream`)
+
+- `modules/common.nix` defines a forced-command SSH key (`restrict,command="${persistBackupStream}"`) on hosts with impermanence (`environment.persistence`).
+- `persist-backup-stream` acquires `/run/persist-backup.lock`, recreates a read-only Btrfs snapshot at `/persist/.backup-snap`, streams `tar --zstd --numeric-owner --acls --xattrs` (excluding `.nobackup`-tagged directories via `--exclude-tag-all=.nobackup`, `config.sops.age.keyFile`, `var/log/journal/*`, `var/cache/*`, and `var/lib/systemd/coredump/*`), and deletes the snapshot on `EXIT`.
+- **Keep `restrict,` in `authorizedKeys`:** On `keywa-pin` hosts (`tyo2`), initrd key extraction intentionally strips `restrict,` entries while keeping them active at runtime. Do **not** embed private infrastructure hostnames, IPs, or local device topology in this repo when modifying backup keys or exclusions.
+
 ### Force-push safety
 
 Before `--force-with-lease`, check `git log @{u}..HEAD` to confirm you're not about to clobber a peer's push.
