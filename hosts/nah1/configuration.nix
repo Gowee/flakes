@@ -109,20 +109,8 @@
   programs.command-not-found.enable = false;
   i18n.supportedLocales = [ "en_US.UTF-8/UTF-8" ];
 
-  nix.settings = {
-    max-jobs = 0;
-    "min-free" = 200 * 1024 * 1024;
-  };
-
-  services.journald.settings.Journal = {
-    Storage = "persistent";
-    SystemMaxUse = lib.mkForce "100M";
-    SystemKeepFree = lib.mkForce "100M";
-    RuntimeMaxUse = lib.mkForce "50M";
-    MaxRetentionSec = lib.mkForce "2weeks";
-  };
-
-  nix.gc.options = lib.mkForce "--delete-older-than 7d";
+  # GC, max-jobs, auto-optimise & journald inherited from nix-maintenance.
+  nix.settings."min-free" = 200 * 1024 * 1024;
 
   # ── User ───────────────────────────────────────────────────────────────
   sops.secrets.root_hash = {

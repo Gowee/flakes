@@ -136,15 +136,7 @@
   # ── Services ───────────────────────────────────────────────────────────
   services.vnstat.enable = true;
 
-  # Journald: persist to /var/log/journal (paired with impermanence above),
-  # cap size to keep disk usage bounded on the 1GB VPS.
-  services.journald.settings.Journal = {
-    Storage = "persistent";
-    SystemMaxUse = "200M";
-    SystemKeepFree = "100M";
-    RuntimeMaxUse = "50M";
-    MaxRetentionSec = "2weeks";
-  };
+  # Journald bounds (persistent, 100M cap, 2weeks) inherited from nix-maintenance.
   services.openssh = {
     enable = true;
     hostKeys = [

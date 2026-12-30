@@ -9,6 +9,7 @@
     self.nixosModules.gravity
     self.nixosModules.ftcp-tcx
     self.nixosModules.common
+    self.nixosModules.nix-maintenance
     self.nixosModules.beszel
     self.nixosModules.keywa-pin
     inputs.sops-nix.nixosModules.sops

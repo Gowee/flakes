@@ -179,19 +179,8 @@
   system.stateVersion = "22.05"; # Did you read the comment?
 
 
-  # Low-resource tuning (1 GiB RAM) & journald bounds on /persist
-  nix.settings = {
-    max-jobs = 0;
-    "min-free" = 200 * 1024 * 1024;
-  };
-
-  services.journald.settings.Journal = {
-    Storage = "persistent";
-    SystemMaxUse = lib.mkForce "100M";
-    SystemKeepFree = lib.mkForce "100M";
-    RuntimeMaxUse = lib.mkForce "50M";
-    MaxRetentionSec = lib.mkForce "2weeks";
-  };
+  # Low-resource tuning (1 GiB RAM); GC, max-jobs, auto-optimise & journald inherited from nix-maintenance.
+  nix.settings."min-free" = 200 * 1024 * 1024;
 
   sops = {
     defaultSopsFile = ./secrets.yaml;

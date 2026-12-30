@@ -177,17 +177,11 @@
     "f /root/.zshrc 0644 root root - #"
   ];
 
-  # Managed remotely via Colmena with max-jobs = 0; omit python3-heavy rebuild/installer tools.
+  # Managed remotely with max-jobs = 0 (inherited from nix-maintenance); omit python3-heavy rebuild/installer tools.
   system.tools.nixos-rebuild.enable = false;
   system.disableInstallerTools = true;
 
-  nix.settings = {
-    max-jobs = 0;
-    "min-free" = 0;
-    # On btrfs with compress-force=zstd and max-jobs = 0, hardlink dedup adds metadata writes
-    # for little gain; nix.gc handles reclaiming unused store paths (matches pi0).
-    auto-optimise-store = lib.mkForce false;
-  };
+  nix.settings."min-free" = 0;
 
   nix.gc = {
     dates = lib.mkForce "daily";

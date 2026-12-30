@@ -67,17 +67,9 @@
     "f /root/.zshrc 0644 root root - #"
   ];
 
-  nix.settings = {
-    max-jobs = 0;
-    min-free = 0;
-    # On btrfs with compress-force=zstd and max-jobs = 0, hardlink dedup adds metadata writes
-    # for little gain; nix.gc handles reclaiming unused store paths.
-    auto-optimise-store = lib.mkForce false;
-  };
-  nix.gc = {
-    dates = lib.mkForce "weekly";
-    options = lib.mkForce "-d";
-  };
+  # max-jobs = 0 and auto-optimise-store = false are inherited from nix-maintenance.
+  nix.settings.min-free = 0;
+  nix.gc.options = lib.mkForce "-d";
 
   # Batch ordinary dirty page-cache writes to reduce SD card metadata churn.
   boot.kernel.sysctl = {

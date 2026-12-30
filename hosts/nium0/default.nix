@@ -8,6 +8,7 @@
     self.nixosModules.shadowsocks
     self.nixosModules.gravity
     self.nixosModules.common
+    self.nixosModules.nix-maintenance
     self.nixosModules.beszel
     inputs.sops-nix.nixosModules.sops
     inputs.disko.nixosModules.disko
