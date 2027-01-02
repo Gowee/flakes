@@ -326,6 +326,10 @@ With `useXtChecksum = false`, `ftcp-tcx status` commonly shows high `partial_ski
 - `persist-backup-stream` acquires `/run/persist-backup.lock`, recreates a read-only Btrfs snapshot at `/persist/.backup-snap`, streams `tar --zstd --numeric-owner --acls --xattrs` (excluding `.nobackup`-tagged directories via `--exclude-tag-all=.nobackup`, `config.sops.age.keyFile`, `var/log/journal/*`, `var/cache/*`, and `var/lib/systemd/coredump/*`), and deletes the snapshot on `EXIT`.
 - **Keep `restrict,` in `authorizedKeys`:** On `keywa-pin` hosts (`tyo2`), initrd key extraction intentionally strips `restrict,` entries while keeping them active at runtime. Do **not** embed private infrastructure hostnames, IPs, or local device topology in this repo when modifying backup keys or exclusions.
 
+### Follow-ups
+
+- Consider moving VictoriaLogs overlay ingestion to authenticated transport (e.g., mTLS or token over HTTPS) instead of relying solely on source-address filtering.
+
 ### Force-push safety
 
 Before `--force-with-lease`, check `git log @{u}..HEAD` to confirm you're not about to clobber a peer's push.
