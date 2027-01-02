@@ -61,5 +61,9 @@ in
     };
   };
 
-  systemd.services.beszel-agent.after = [ "beszel-hub.service" ];
+  services.beszel.agent.environment.HUB_URL = lib.mkForce "http://${cfg.host}:${toString cfg.port}";
+  systemd.services.beszel-agent = {
+    after = [ "beszel-hub.service" ];
+    wants = [ "beszel-hub.service" ];
+  };
 }

@@ -1,4 +1,4 @@
-{ config, pkgs, ... }:
+{ config, lib, pkgs, ... }:
 let
   # pkgs.beszel bundles beszel-hub + embedded webui (~36 MiB) and fetchsmartctl (~6.2 MiB);
   # extract only the ~11 MiB agent binary so agent-only nodes avoid carrying the hub.
@@ -19,6 +19,7 @@ in
     environment = {
       HUB_URL = "https://beszel.${config.networking.domain}";
       SYSTEM_NAME = config.networking.hostName;
+      DISABLE_SSH = lib.mkDefault "true";
     };
   };
 
