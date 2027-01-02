@@ -909,8 +909,12 @@ in
             https://raw.githubusercontent.com/tuna/gravity/artifacts/artifacts/registry.json \
             --output /var/lib/gravity/registry.json.new
           mv /var/lib/gravity/registry.json.new /var/lib/gravity/registry.json
-          /run/current-system/systemd/bin/systemctl reload-or-restart --no-block gravity || true
-          /run/current-system/systemd/bin/systemctl reload-or-restart --no-block gravity-ipsec || true
+          ${lib.optionalString (cfg.config != null) ''
+            /run/current-system/systemd/bin/systemctl reload-or-restart --no-block gravity || true
+          ''}
+          ${lib.optionalString cfg.ipsec.enable ''
+            /run/current-system/systemd/bin/systemctl reload-or-restart --no-block gravity-ipsec || true
+          ''}
           ${lib.optionalString cfg.sync.enable ''
             /run/current-system/systemd/bin/systemctl start --no-block gravity-sync-auth.service || true
             /run/current-system/systemd/bin/systemctl start --no-block gravity-sync.service || true
