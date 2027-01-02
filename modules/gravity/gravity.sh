@@ -210,11 +210,6 @@ version_ge() {
   [[ "$(printf '%s\n%s\n' "$b" "$a" | sort -V | head -n 1)" == "$b" ]]
 }
 
-is_own_org() {
-  local o="$1"
-  [[ -n "$o" && " $OWN_ORGS " == *" $o "* ]]
-}
-
 # Global state populated by collect_all()
 CAPPED=0
 PAUSED=0
@@ -695,6 +690,7 @@ collect_sas() {
 }
 
 collect_babel() {
+  local include_protos="${1:-1}"
   BABEL_PROTOS_TSV=""
   BABEL_NBRS_TSV=""
   BABEL_ROUTES_TSV=""
@@ -709,25 +705,31 @@ collect_babel() {
     return 0
   fi
 
-  local protos_raw=""
-  if ! protos_raw=$(birdc "show protocols" 2>&1); then
-    BIRDC_ERR="${protos_raw%%$'\n'*}"
-    return 0
+  if [[ "$include_protos" == "1" ]]; then
+    local protos_raw=""
+    if ! protos_raw=$(birdc "show protocols" 2>&1); then
+      BIRDC_ERR="${protos_raw%%$'\n'*}"
+      return 0
+    fi
+
+    BABEL_PROTOS_TSV=$(awk '
+      /^BIRD / || /^Name / || /^$/ { next }
+      {
+        info = ""
+        for (i = 6; i <= NF; i++) info = info (info == "" ? "" : " ") $i
+        printf "%s\t%s\t%s\t%s\t%s\t%s\n", $1, $2, $3, $4, $5, (info == "" ? "-" : info)
+      }
+    ' <<<"$protos_raw")
+
+    BGP_VULTR_STATE=$(awk -F'\t' '$1 == "vultr" { print $4 ( $6 != "-" ? " (" $6 ")" : "" ); exit }' <<<"$BABEL_PROTOS_TSV")
   fi
 
-  BABEL_PROTOS_TSV=$(awk '
-    /^BIRD / || /^Name / || /^$/ { next }
-    {
-      info = ""
-      for (i = 6; i <= NF; i++) info = info (info == "" ? "" : " ") $i
-      printf "%s\t%s\t%s\t%s\t%s\t%s\n", $1, $2, $3, $4, $5, (info == "" ? "-" : info)
-    }
-  ' <<<"$protos_raw")
-
-  BGP_VULTR_STATE=$(awk -F'\t' '$1 == "vultr" { print $4 ( $6 != "-" ? " (" $6 ")" : "" ); exit }' <<<"$BABEL_PROTOS_TSV")
-
   local nbrs_raw=""
-  if nbrs_raw=$(birdc "show babel neighbors" 2>/dev/null); then
+  if ! nbrs_raw=$(birdc "show babel neighbors" 2>&1); then
+    [[ "$include_protos" != "1" ]] && BIRDC_ERR="${nbrs_raw%%$'\n'*}"
+    nbrs_raw=""
+  fi
+  if [[ -n "$nbrs_raw" ]]; then
     BABEL_NBRS_TSV=$(awk '
       /^BIRD / || /^babel/ || /^IP address/ || /^$/ { next }
       NF >= 7 && $2 ~ /^(gn|swan)/ {
@@ -779,6 +781,7 @@ collect_babel() {
 }
 
 correlate_peers() {
+  local compute_exit="${1:-1}"
   # Build unified peer table keyed by interface name (plus any SA without interface).
   # Output columns:
   # 1:org 2:cn 3:iface 4:link_up 5:fam 6:ike_st 7:child_st 8:cost 9:nbr_routes
@@ -866,6 +869,7 @@ correlate_peers() {
   EXIT_IFACE=""
   EXIT_COST="null"
   EXIT_RTT_MS="null"
+  [[ "$compute_exit" != "1" ]] && return 0
   if [[ "$BIRD_ENABLED" != "1" ]]; then
     EXIT_KIND="disabled"
     EXIT_SUMMARY="disabled"
@@ -1314,15 +1318,22 @@ collect_ftcp() {
   IFS=$'\t' read -r FTCP_EST FTCP_TOTAL FTCP_RX_RW FTCP_TX_FULL FTCP_TX_INCR FTCP_CSUM_ERR FTCP_MTU_SKIP FTCP_GSO_SKIP FTCP_FRAG_SKIP <<<"$parsed"
 }
 
+collect_peer_data() {
+  collect_links
+  collect_sas
+  collect_babel 0
+  correlate_peers 0
+}
+
 collect_all() {
   collect_traffic_cap
   collect_registry
   collect_units
   collect_links
   collect_sas
-  collect_babel
+  collect_babel 1
   collect_ftcp
-  correlate_peers
+  correlate_peers 1
   run_passive_diag
 }
 
@@ -1347,79 +1358,89 @@ print_peer_table() {
   printf '%s%-15s %-15s %-12s %-4s %-12s %-6s %-6s %-8s %-15s %-6s%s\n' \
     "$C_BOLD" "ORG" "PEER" "IFACE" "FAM" "SA" "COST" "HELLO" "RTT" "IF RX/TX" "ROUTES" "$C_RESET"
 
-  local shown=0 omitted=0 omitted_bad=0
-  local org cn ifc up fam ike cst cost _nrt hel rtt _rxb _txb rxp txp brc _rip _est lnk_rxb lnk_txb
-  while IFS=$'\t' read -r org cn ifc up fam ike cst cost _nrt hel rtt _rxb _txb rxp txp brc _rip _est lnk_rxb lnk_txb; do
-    [[ -z "$ifc" ]] && continue
-    local is_bad=0
-    if [[ "$up" != "UP" || "$ike" != "ESTABLISHED" || "$cost" == "-" ]]; then
-      is_bad=1
-    elif (( rxp == 0 && txp > 0 )); then
-      is_bad=1
-    elif [[ "$cost" != "-" ]] && (( cost >= 65535 || hel < 12 )); then
-      is_bad=1
-    fi
+  # Render in a single awk pass to avoid per-row subshell forks for fmt_bytes/RTT formatting.
+  awk -F'\t' \
+    -v filter_mode="$filter_mode" \
+    -v own_orgs="$OWN_ORGS" \
+    -v c_reset="$C_RESET" \
+    -v c_dim="$C_DIM" \
+    -v c_red="$C_RED" \
+    -v c_yellow="$C_YELLOW" '
+    function fmt_bytes(b) {
+      if (b >= 1099511627776) return sprintf("%.1fT", b / 1099511627776)
+      if (b >= 1073741824) return sprintf("%.1fG", b / 1073741824)
+      if (b >= 1048576) return sprintf("%.1fM", b / 1048576)
+      if (b >= 1024) return sprintf("%.1fK", b / 1024)
+      return sprintf("%dB", b)
+    }
+    BEGIN {
+      n = split(own_orgs, arr, /[[:space:]]+/)
+      for (i = 1; i <= n; i++) if (arr[i] != "") own[arr[i]] = 1
+      target_org = ""
+      if (index(filter_mode, "org:") == 1) target_org = substr(filter_mode, 5)
+      shown = 0; omitted = 0; omitted_bad = 0
+    }
+    $3 == "" { next }
+    {
+      org = $1; cn = $2; ifc = $3; up = $4; fam = $5; ike = $6; cst = $7
+      cost = $8; hel = $10; rtt = $11; rxp = $14 + 0; txp = $15 + 0
+      brc = $16 + 0; lnk_rxb = $19 + 0; lnk_txb = $20 + 0
 
-    case "$filter_mode" in
-      missing)
-        (( is_bad == 0 )) && continue
-        ;;
-      org:*)
-        local target_org="${filter_mode#org:}"
-        [[ "$org" != "$target_org" ]] && continue
-        ;;
-      summary)
-        if ! is_own_org "$org" && [[ "$up" == "UP" && "$ike" != "-" ]]; then
-          omitted=$((omitted + 1))
-          (( is_bad == 1 )) && omitted_bad=$((omitted_bad + 1))
-          continue
-        fi
-        ;;
-      all)
-        ;;
-    esac
+      is_bad = 0
+      if (up != "UP" || ike != "ESTABLISHED" || cost == "-") {
+        is_bad = 1
+      } else if (rxp == 0 && txp > 0) {
+        is_bad = 1
+      } else if (cost + 0 >= 65535 || hel + 0 < 12) {
+        is_bad = 1
+      }
 
-    local sa_str="$ike"
-    if [[ "$up" != "UP" ]]; then
-      sa_str="IF_DOWN"
-    elif [[ "$ike" == "ESTABLISHED" && "$cst" == "INSTALLED" ]]; then
-      if (( rxp == 0 && txp > 0 )); then
-        sa_str="0-RX"
-      else
-        sa_str="ESTABLISHED"
-      fi
-    fi
+      if (filter_mode == "missing") {
+        if (!is_bad) next
+      } else if (target_org != "") {
+        if (org != target_org) next
+      } else if (filter_mode == "summary") {
+        if (!(org in own) && up == "UP" && ike != "-") {
+          omitted++
+          if (is_bad) omitted_bad++
+          next
+        }
+      }
 
-    local rtt_str="-"
-    if [[ "$rtt" != "-" ]]; then
-      rtt_str=$(awk -v r="$rtt" 'BEGIN { printf "%.1fms", r }')
-    fi
-    local hel_str="-"
-    [[ "$hel" != "-" ]] && hel_str="${hel}/16"
-    local traf_str
-    traf_str="$(fmt_bytes "$lnk_rxb")/$(fmt_bytes "$lnk_txb")"
+      sa_str = ike
+      if (up != "UP") {
+        sa_str = "IF_DOWN"
+      } else if (ike == "ESTABLISHED" && cst == "INSTALLED") {
+        sa_str = (rxp == 0 && txp > 0 ? "0-RX" : "ESTABLISHED")
+      }
 
-    local line_color=""
-    if (( is_bad == 1 )); then
-      line_color="$C_YELLOW"
-      [[ "$up" != "UP" || "$ike" == "-" ]] && line_color="$C_RED"
-    fi
+      rtt_str = (rtt != "-" ? sprintf("%.1fms", rtt + 0) : "-")
+      hel_str = (hel != "-" ? hel "/16" : "-")
+      traf_str = fmt_bytes(lnk_rxb) "/" fmt_bytes(lnk_txb)
 
-    printf '%s%-15.15s %-15.15s %-12s %-4s %-12s %-6s %-6s %-8s %-15s %-6s%s\n' \
-      "$line_color" "$org" "$cn" "$ifc" "$fam" "$sa_str" "$cost" "$hel_str" "$rtt_str" "$traf_str" "$brc" "$C_RESET"
-    shown=$((shown + 1))
-  done <<<"$JOINED_PEERS_TSV"
+      line_color = ""
+      if (is_bad) {
+        line_color = c_yellow
+        if (up != "UP" || ike == "-") line_color = c_red
+      }
 
-  if (( shown == 0 )); then
-    printf '  %s(no matching tunnels)%s\n' "$C_DIM" "$C_RESET"
-  fi
-  if (( omitted > 0 )); then
-    if (( omitted_bad > 0 )); then
-      printf '  %s... and %d external peer link(s) (%d degraded; inspect: gravity peers --missing)%s\n' "$C_DIM" "$omitted" "$omitted_bad" "$C_RESET"
-    else
-      printf '  %s... and %d external peer link(s) (use: gravity peers or gravity --all)%s\n' "$C_DIM" "$omitted" "$C_RESET"
-    fi
-  fi
+      printf "%s%-15.15s %-15.15s %-12s %-4s %-12s %-6s %-6s %-8s %-15s %-6d%s\n", \
+        line_color, org, cn, ifc, fam, sa_str, cost, hel_str, rtt_str, traf_str, brc, c_reset
+      shown++
+    }
+    END {
+      if (shown == 0) {
+        printf "  %s(no matching tunnels)%s\n", c_dim, c_reset
+      }
+      if (omitted > 0) {
+        if (omitted_bad > 0) {
+          printf "  %s... and %d external peer link(s) (%d degraded; inspect: gravity peers --missing)%s\n", c_dim, omitted, omitted_bad, c_reset
+        } else {
+          printf "  %s... and %d external peer link(s) (use: gravity peers or gravity --all)%s\n", c_dim, omitted, c_reset
+        }
+      }
+    }
+  ' <<<"$JOINED_PEERS_TSV"
 
   if (( show_conn == 1 && SA_CONN_TOTAL > 0 )); then
     printf '\n%sConnecting SAs (%d):%s\n' "$C_BOLD" "$SA_CONN_TOTAL" "$C_RESET"
@@ -1735,7 +1756,7 @@ case "$CMD" in
     fi
     ;;
   peers)
-    collect_all
+    collect_peer_data
     local_mode="all"
     if (( OPT_MISSING == 1 )); then
       local_mode="missing"
@@ -1745,7 +1766,7 @@ case "$CMD" in
     print_peer_table "$local_mode" "$OPT_CONNECTING"
     ;;
   routes)
-    collect_all
+    collect_peer_data
     print_routes_table
     ;;
   blackhole)
