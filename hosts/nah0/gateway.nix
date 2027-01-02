@@ -47,6 +47,9 @@ with lib;
               http.tls.certResolver = "le";
               http3 = { };
             };
+            ircs = {
+              address = ":6697";
+            };
           };
           certificatesResolvers.le.acme = {
             email = "whygowe@gmail.com";
@@ -124,6 +127,16 @@ with lib;
                 middlewares = [ "vl-ui-auth" "vl-ratelimit" ];
                 service = "victorialogs";
               };
+              soju-ws = {
+                rule = "Host(`velvet.${config.networking.domain}`) && Path(`/socket`)";
+                entryPoints = [ "https" ];
+                service = "soju-ws";
+              };
+              gamja = {
+                rule = "Host(`velvet.${config.networking.domain}`)";
+                entryPoints = [ "https" ];
+                service = "gamja";
+              };
             };
             services = {
               beszel = {
@@ -137,6 +150,45 @@ with lib;
                 loadBalancer = {
                   servers = [
                     { url = "http://127.0.0.1:9428"; }
+                  ];
+                };
+              };
+              soju-ws = {
+                loadBalancer = {
+                  servers = [
+                    { url = "http://127.0.0.1:6680"; }
+                  ];
+                };
+              };
+              gamja = {
+                loadBalancer = {
+                  servers = [
+                    { url = "http://127.0.0.1:6681"; }
+                  ];
+                };
+              };
+            };
+          };
+          tcp = {
+            routers = {
+              soju-tls-nah0 = {
+                rule = "HostSNI(`nah0.${config.networking.domain}`)";
+                entryPoints = [ "ircs" ];
+                tls.certResolver = "le";
+                service = "soju-tls";
+              };
+              soju-tls-velvet = {
+                rule = "HostSNI(`velvet.${config.networking.domain}`)";
+                entryPoints = [ "ircs" ];
+                tls.certResolver = "le";
+                service = "soju-tls";
+              };
+            };
+            services = {
+              soju-tls = {
+                loadBalancer = {
+                  servers = [
+                    { address = "127.0.0.1:6667"; }
                   ];
                 };
               };
